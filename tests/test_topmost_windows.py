@@ -281,11 +281,10 @@ def test_the_raised_card_sits_above_a_topmost_and_a_full_size_window(qtbot):
 
 def test_the_real_verdict_treats_an_ordinary_cover_as_no_shell_popup(
         qtbot, foreign_window):
-    """G7's real half: the verdict's ordinary cover is exactly the old
-    covered-by-another-program question, and a console window is no shell
-    popup - so the keep-alive still beats it. The flyout classes themselves
-    cannot be opened headless; ``test_round15_g7_shell_popups`` pins them
-    over a fake window list."""
+    """G7's real half: another program's ordinary window is still a cover - the
+    verdict excludes only the shell's own surfaces - so the keep-alive still
+    beats it. The flyout classes themselves cannot be opened headless;
+    ``test_round15_g7_shell_popups`` pins them over a fake window list."""
     card = _card(qtbot)
     _cover_with(foreign_window, card)
     QTest.qWait(120)

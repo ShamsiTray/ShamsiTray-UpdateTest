@@ -2031,6 +2031,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         click inside that window has the cursor over the icon just the same.
         A dismissal recorded away from the icon leaves the marker False, so
         dismissing the popup elsewhere and then clicking the icon still opens.
+        A tray icon in the hidden-icons overflow is reached through that flyout,
+        whose own press is the dismissal - the marker knows that reach and
+        holds long enough for it (base_window's two marker windows).
         """
         return self.calendar_widget.consume_outside_click_dismissal()
 

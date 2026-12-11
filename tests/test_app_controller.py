@@ -2168,6 +2168,69 @@ def test_tray_click_still_closes_an_uncovered_popup(tray, monkeypatch):
     assert not cal.isVisible()
 
 
+def test_a_calendar_opened_from_the_hidden_icons_flyout_still_closes(
+        tray, monkeypatch):
+    """The reported bug: with the tray icon in the overflow, reaching for it
+    meant opening the hidden-icons flyout first, and that press dismissed the
+    unpinned popup while the cursor sat on the flyout's chevron. The icon's own
+    click then read as "open", so the calendar could never be closed."""
+    import ui.windows.base_window as base_window_module
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    cal = tray.calendar_widget
+    cal.set_always_on_top(False)   # hidden: only the band is recorded
+    cal.show()
+    # The cursor is on the flyout's chevron, nowhere near the hidden icon...
+    monkeypatch.setattr(tray, "geometry",
+                        lambda: QRect(QCursor.pos() + QPoint(400, 400), QSize(8, 8)))
+    # ...and the flyout is what the press handed the foreground to.
+    monkeypatch.setattr(base_window_module, "win32_foreground_is_tray_flyout",
+                        lambda: True)
+    shown = []
+    monkeypatch.setattr(tray, "show_calendar", lambda: shown.append(1))
+
+    class _NoActiveWindow:
+        @staticmethod
+        def activeWindow():
+            return None
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(base_window_module, "QApplication", _NoActiveWindow)
+        scoped.setattr(cal, "isActiveWindow", lambda: False)
+        cal.changeEvent(QEvent(QEvent.Type.ActivationChange))
+
+    assert not cal.isVisible()
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+
+    assert shown == []   # the icon's click completes the toggle, no reopen
+
+
+def test_the_hidden_icons_flyout_above_the_popup_is_not_a_cover(tray, monkeypatch):
+    """A pinned popup never loses activation, so the flyout simply sits above it.
+    That is not another program covering the calendar: the tray click closes it
+    instead of raising the popup over the flyout the user is standing in."""
+    import utils.ui_helpers as ui_helpers_module
+    from PySide6.QtWidgets import QSystemTrayIcon
+    from utils.ui_helpers import CoverVerdict
+
+    cal = tray.calendar_widget
+    cal.show()
+    monkeypatch.setattr(
+        ui_helpers_module, "win32_cover_verdict",
+        lambda hwnd: CoverVerdict(
+            foreign_cover=True,
+            shell_popups=("TopLevelWindowForOverflowXamlIsland",)))
+    raised = []
+    monkeypatch.setattr(cal, "bring_to_front", lambda: raised.append(1))
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+
+    assert raised == []
+    assert not cal.isVisible()
+
+
 def test_tray_click_completes_a_just_dismissed_popup(tray, monkeypatch):
     """Unpinned: the press half of a tray click already dismissed the popup, so
     the release must finish the toggle instead of reopening it."""

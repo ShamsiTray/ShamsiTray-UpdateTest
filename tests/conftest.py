@@ -97,6 +97,22 @@ def silent_reminder_pings(monkeypatch):
     monkeypatch.setattr(controller, "play_reminder_sound", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def no_real_shell_focus(monkeypatch):
+    """Pin the "did the tray flyout take the foreground?" query to False.
+
+    That query reads the real desktop, and a popup dismissal test must not
+    depend on whatever happens to hold focus on the developer's machine (a
+    console running the suite sits there, and on another host it could be the
+    shell's own flyout). Tests that pin the flyout verdict patch the seam
+    themselves.
+    """
+    import ui.windows.base_window as base_window_module
+
+    monkeypatch.setattr(base_window_module,
+                        "win32_foreground_is_tray_flyout", lambda: False)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def load_app_fonts():
     """Load the bundled fonts once, before any test measures.

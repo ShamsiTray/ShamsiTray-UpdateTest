@@ -79,6 +79,34 @@ def test_an_ordinary_foreign_topmost_window_earns_a_re_assert():
     ])
     assert verdict.foreign_cover is True
     assert verdict.shell_popups == ()
+    assert verdict.ordinary_cover is True
+
+
+@pytest.mark.parametrize("class_name", ui_helpers.TRAY_FLYOUT_CLASSES)
+def test_a_tray_flyout_is_never_an_ordinary_cover(class_name):
+    """The notification area's overflow panel is above a popup opened from the
+    tray every time the user goes back for the icon, so it must not read as
+    "another program covers it": the tray click there is the close, not a
+    request to raise the popup over the flyout the user is standing in."""
+    verdict = _verdict([_window(class_name)])
+    assert verdict.foreign_cover is True
+    assert verdict.ordinary_cover is False
+
+
+def test_a_tray_flyout_stands_down_the_cover_even_beside_another_program():
+    """The flyout means the user is at the tray, and the click that follows is a
+    toggle: whatever else happens to be behind it earns no raise either."""
+    verdict = _verdict([
+        _window("MediaPlayerClassicW", pid=777, tool_window=False, topmost=False),
+        _window("NotifyIconOverflowWindow"),
+    ])
+    assert verdict.ordinary_cover is False
+
+
+def test_the_tray_flyouts_are_listed_among_the_shell_popups():
+    """One owner for the class names: the panel the user reaches their icon
+    through is a surface the keep-alive must not climb over either."""
+    assert set(ui_helpers.TRAY_FLYOUT_CLASSES) <= set(ui_helpers.SHELL_POPUP_CLASSES)
 
 
 def test_a_window_of_our_own_process_is_neither_a_cover_nor_a_shell_popup():

@@ -348,10 +348,20 @@ DWMWA_CLOAKED = 14
 # "TopLevelWindowForOverflowXamlIsland" (titled "System tray overflow window.",
 # owned by explorer.exe), and the Quick Settings/calendar flyouts ride
 # "Xaml_WindowedPopupClass" (titled "PopupHost", owned by Shell_TrayWnd).
-SHELL_POPUP_CLASSES = (
-    "#32768",                               # every Win32 popup menu
+# The notification area's overflow panel, which is the only way to reach a tray
+# icon that does not fit on the strip. Reaching such an icon means opening this
+# panel first, and that press takes the foreground before the icon's own click
+# is delivered - so it is the tray talking, not another program.
+TRAY_FLYOUT_CLASSES = (
     "NotifyIconOverflowWindow",             # Windows 10's hidden-icons flyout
     "TopLevelWindowForOverflowXamlIsland",  # Windows 11's hidden-icons flyout
+)
+_TRAY_FLYOUT_CLASSES_CASEFOLD = frozenset(
+    name.casefold() for name in TRAY_FLYOUT_CLASSES)
+
+SHELL_POPUP_CLASSES = (
+    *TRAY_FLYOUT_CLASSES,
+    "#32768",                               # every Win32 popup menu
     "XamlExplorerHostIslandWindow",         # Windows 11's shell flyout host
     "Xaml_WindowedPopupClass",              # Windows 11's shell popup host
     "Windows.UI.Core.CoreWindow",           # UWP/shell flyouts
@@ -525,6 +535,17 @@ class CoverVerdict:
     shell_popups: tuple = ()
     above: tuple = ()
 
+    @property
+    def ordinary_cover(self) -> bool:
+        """Whether another program's ordinary window is above and over this one.
+
+        The shell's own surfaces are excluded, taskbar and tray flyouts first
+        of all: a popup opened from the tray has the toolbar and its flyouts
+        above it as a matter of course, so reading them as "another program
+        covers it" turned the tray click into a raise instead of the close the
+        user asked for."""
+        return self.foreign_cover and not self.shell_popups
+
 
 def _rect_tuple(rect: "_WIN32_RECT") -> tuple:
     return (rect.left, rect.top, rect.right, rect.bottom)
@@ -590,6 +611,33 @@ def _shell_process_id():
     return pid.value or None
 
 
+def _window_info(hwnd: int, foreground) -> AboveWindow:
+    """Read one top-level window's Z-order-relevant facts."""
+    user32 = _typed_user32()
+    visible = bool(user32.IsWindowVisible(hwnd))
+    cloaked = win32_window_is_cloaked(hwnd) if visible else False
+    pid = ctypes.c_ulong()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    rect = _WIN32_RECT()
+    has_rect = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect)))
+    class_buffer = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, class_buffer, 256)
+    style = user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+    return AboveWindow(
+        hwnd=int(hwnd),
+        class_name=class_buffer.value,
+        pid=pid.value,
+        rect=_rect_tuple(rect) if has_rect else (0, 0, 0, 0),
+        visible=visible,
+        cloaked=cloaked,
+        foreground=hwnd == foreground,
+        topmost=bool(style & _WS_EX_TOPMOST),
+        tool_window=bool(style & _WS_EX_TOOLWINDOW),
+        has_owner=bool(user32.GetWindow(hwnd, GW_OWNER)),
+        app_window=bool(style & _WS_EX_APPWINDOW),
+    )
+
+
 def _windows_above(hwnd: int) -> tuple:
     """Every top-level window above ``hwnd`` in the Z order, nearest first."""
     user32 = _typed_user32()
@@ -597,30 +645,28 @@ def _windows_above(hwnd: int) -> tuple:
     windows = []
     above = user32.GetWindow(hwnd, GW_HWNDPREV)
     while above:
-        visible = bool(user32.IsWindowVisible(above))
-        cloaked = win32_window_is_cloaked(above) if visible else False
-        pid = ctypes.c_ulong()
-        user32.GetWindowThreadProcessId(above, ctypes.byref(pid))
-        rect = _WIN32_RECT()
-        has_rect = bool(user32.GetWindowRect(above, ctypes.byref(rect)))
-        class_buffer = ctypes.create_unicode_buffer(256)
-        user32.GetClassNameW(above, class_buffer, 256)
-        style = user32.GetWindowLongW(above, _GWL_EXSTYLE)
-        windows.append(AboveWindow(
-            hwnd=int(above),
-            class_name=class_buffer.value,
-            pid=pid.value,
-            rect=_rect_tuple(rect) if has_rect else (0, 0, 0, 0),
-            visible=visible,
-            cloaked=cloaked,
-            foreground=above == foreground,
-            topmost=bool(style & _WS_EX_TOPMOST),
-            tool_window=bool(style & _WS_EX_TOOLWINDOW),
-            has_owner=bool(user32.GetWindow(above, GW_OWNER)),
-            app_window=bool(style & _WS_EX_APPWINDOW),
-        ))
+        windows.append(_window_info(above, foreground))
         above = user32.GetWindow(above, GW_HWNDPREV)
     return tuple(windows)
+
+
+def win32_foreground_is_tray_flyout() -> bool:
+    """(Windows) Did the hidden-icons flyout just take the foreground?
+
+    A tray icon that does not fit on the strip can only be reached through that
+    flyout, and opening it takes the foreground before the icon's own click
+    arrives. A popup that dismissed itself on that press then read the icon's
+    click as "open again" - which is how the calendar became impossible to close
+    from the overflow. ``False`` off Windows or when nothing holds the
+    foreground."""
+    if sys.platform != "win32":
+        return False
+    user32 = _typed_user32()
+    foreground = user32.GetForegroundWindow()
+    if not foreground:
+        return False
+    class_name = _window_info(foreground, foreground).class_name
+    return class_name.casefold() in _TRAY_FLYOUT_CLASSES_CASEFOLD
 
 
 def _is_shell_popup(window: AboveWindow, shell_pid) -> bool:
@@ -677,18 +723,21 @@ def win32_cover_verdict(hwnd: int) -> CoverVerdict:
 
 
 def win32_covered_by_foreign(hwnd: int) -> bool:
-    """(Windows) Is another program's window above ``hwnd`` and over it?
+    """(Windows) Is another program's ordinary window above ``hwnd`` and over it?
 
     The walk starts at the window directly above ``hwnd`` in the Z order and
     climbs. A window counts only when it is visible, not DWM-cloaked, owned by
     ANOTHER process, and its rect overlaps ``hwnd``'s. Our own windows never
     count: the card's own «بعداً» menu is a popup of this process, and a
     re-assert while it is open is exactly the bug this verdict exists to
-    prevent - the menu would end up beneath the card it belongs to.
+    prevent - the menu would end up beneath the card it belongs to. The
+    shell's own surfaces never count either (``CoverVerdict.ordinary_cover``):
+    the taskbar and its tray flyouts sit above a popup opened from the tray every
+    time, and the click that follows is the user closing it.
 
     ``False`` for an unreadable handle, which keeps a card that Qt has not
     mapped yet from asking for a band it cannot join."""
-    return win32_cover_verdict(hwnd).foreign_cover
+    return win32_cover_verdict(hwnd).ordinary_cover
 
 
 class HoverDriverMixin:
