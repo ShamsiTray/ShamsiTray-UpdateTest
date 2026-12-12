@@ -1,0 +1,2890 @@
+"""Tests for core.app_controller: the update-flow orchestration, tray icon
+rendering, timers, theme/startup settings and the window lifecycle."""
+import datetime
+import sys
+
+import jdatetime
+import pytest
+from PySide6.QtCore import QPoint, QRect, QSize, Qt
+from PySide6.QtGui import QCursor
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+import core.app_controller as controller_module
+import core.event_service as event_service_module
+import ui.widgets.tray_menu as tray_menu_module
+from config import APP_CONFIG
+from core.app_controller import (AUTO_CHECK_MAX_RETRIES, AUTO_CHECK_RETRY_DELAY_MS,
+                                 DEBUG_DATA_VERSION_ENV, HOLIDAY_RETRY_DELAY_MS,
+                                 HOLIDAY_RETRY_MAX_ATTEMPTS, SystemTrayIcon,
+                                 TIME_CHANGE_COALESCE_MS)
+from ui.widgets.checkbox import IconCheckboxActionWidget
+from ui.widgets.menu_widgets import MenuActionWidget
+from ui.windows.event_manager_window import EventManagerWindow
+from utils.display_text import strip_marks
+from utils.event_io import REMINDER_DAILY_FIELD, REMINDER_FIELD
+
+
+# --- helpers ---------------------------------------------------------------------
+
+
+def _spy(obj, name):
+    """Replace a bound method with a recorder; returns (calls, restore)."""
+    calls = []
+    original = getattr(obj, name)
+
+    def recorder(*args, **kwargs):
+        calls.append((args, kwargs))
+        return None
+
+    setattr(obj, name, recorder)
+    return calls, original
+
+
+class _FakeScreen:
+    """Stand-in for a QScreen: the update family's centering reads exactly one
+    call off it (availableGeometry), so a fabricated work area can prove a
+    dialog centered inside it."""
+    def __init__(self, geometry):
+        self._geometry = geometry
+
+    def availableGeometry(self):
+        return self._geometry
+
+
+# --- boot & settings ---------------------------------------------------------------
+
+
+def test_boot_reads_stored_theme(tray):
+    assert tray.current_theme in (APP_CONFIG.Theme.DARK, APP_CONFIG.SYSTEM_LIGHT_THEME)
+
+
+def test_boot_detects_dark_theme_off_windows(tray, monkeypatch):
+    """Off Windows there is no registry to read, so detection falls back to dark
+    instead of raising - a verdict that must not depend on the host's own
+    personalization, hence the simulated platform."""
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    assert tray._get_windows_theme() == APP_CONFIG.Theme.DARK
+
+
+def test_saved_theme_preference_wins(user_data, monkeypatch, qtbot, fake_startup_registry):
+    from utils.json_settings import JsonSettings
+
+    settings = JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)
+    settings.setValue(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY,
+                      APP_CONFIG.SYSTEM_LIGHT_THEME)
+    tray = SystemTrayIcon(settings=settings, startup_registry=fake_startup_registry)
+    assert tray.current_theme == APP_CONFIG.SYSTEM_LIGHT_THEME
+    APP_CONFIG.set_theme(APP_CONFIG.Theme.DARK)  # restore global palette
+
+
+def test_legacy_light_preference_resolves_onto_the_light_theme(
+        user_data, monkeypatch, qtbot, fake_startup_registry):
+    """A "light" saved before the stock light theme retired keeps its intent:
+    boot lands on the designated light theme, not the dark fallback."""
+    from utils.json_settings import JsonSettings
+
+    settings = JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)
+    settings.setValue(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY, "light")
+    tray = SystemTrayIcon(settings=settings, startup_registry=fake_startup_registry)
+    assert tray.current_theme == APP_CONFIG.SYSTEM_LIGHT_THEME
+    APP_CONFIG.set_theme(APP_CONFIG.Theme.DARK)  # restore global palette
+
+
+def test_boot_warns_when_current_year_has_no_holidays(user_data, monkeypatch, fake_startup_registry):
+    """A missing current Jalali year is a silent data cliff: Fridays still
+    render red while the official holidays quietly vanish, so boot says so."""
+    import logging
+
+    from utils.json_settings import JsonSettings
+
+    monkeypatch.setattr(controller_module, "resolve_holidays_store", lambda: {})
+    records = []
+    capture = logging.Handler()
+    capture.emit = lambda record: records.append(record)
+    controller_logger = logging.getLogger("core.app_controller")
+    old_level = controller_logger.level
+    controller_logger.addHandler(capture)
+    controller_logger.setLevel(logging.WARNING)
+    try:
+        SystemTrayIcon(settings=JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH),
+                       startup_registry=fake_startup_registry)
+    finally:
+        controller_logger.removeHandler(capture)
+        controller_logger.setLevel(old_level)
+    assert any("No holiday data for the current Jalali year" in r.getMessage()
+               for r in records)
+
+
+def test_debug_data_version_override(user_data, monkeypatch, qtbot, fake_startup_registry):
+    from utils.json_settings import JsonSettings
+
+    monkeypatch.setenv(DEBUG_DATA_VERSION_ENV, "777")
+    tray = SystemTrayIcon(settings=JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH),
+                          startup_registry=fake_startup_registry)
+    assert tray.update_checker._current_data_version == 777
+
+
+def test_debug_data_version_invalid_value_is_ignored(user_data, monkeypatch, qtbot, fake_startup_registry):
+    from utils.json_settings import JsonSettings
+
+    monkeypatch.setenv(DEBUG_DATA_VERSION_ENV, "not-a-number")
+    tray = SystemTrayIcon(settings=JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH),
+                          startup_registry=fake_startup_registry)
+    assert tray.update_checker._current_data_version != "not-a-number"
+    assert isinstance(tray.update_checker._current_data_version, int)
+
+
+# --- update check scheduling ---------------------------------------------------------
+
+
+def test_auto_check_disabled_by_setting(tray, monkeypatch):
+    tray.settings.setValue(APP_CONFIG.UPDATE_CHECK_ENABLED_SETTING_KEY, False)
+    check_calls, _ = _spy(tray.update_checker, "check")
+    tray._auto_check_updates()
+    assert check_calls == []
+
+
+def test_auto_check_skipped_within_24h(tray, monkeypatch):
+    now_ms = int(datetime.datetime.now().timestamp() * 1000)
+    tray.settings.setValue(APP_CONFIG.LAST_UPDATE_CHECK_SETTING_KEY, now_ms)
+    check_calls, _ = _spy(tray.update_checker, "check")
+    tray._auto_check_updates()
+    assert check_calls == []
+
+
+def test_auto_check_runs_when_last_check_is_old(tray, monkeypatch):
+    old_ms = int(datetime.datetime.now().timestamp() * 1000) - 25 * 60 * 60 * 1000
+    tray.settings.setValue(APP_CONFIG.LAST_UPDATE_CHECK_SETTING_KEY, old_ms)
+    check_calls, _ = _spy(tray.update_checker, "check")
+    tray._auto_check_updates()
+    assert len(check_calls) == 1
+
+
+def test_successful_conclusion_stamps_last_check(tray):
+    before = int(datetime.datetime.now().timestamp() * 1000)
+    tray._on_check_concluded(False)
+    stamped = tray.settings.value(APP_CONFIG.LAST_UPDATE_CHECK_SETTING_KEY, 0, type=int)
+    assert stamped >= before
+    assert tray._auto_check_retries == 0
+
+
+def test_failed_auto_check_schedules_retry(tray):
+    tray._manual_update_check = False
+    tray._auto_check_retries = 0
+    tray._on_round_finished(controller_module.APP_STATE_FAILED,
+                            controller_module.HOLIDAYS_STATE_CURRENT)
+    tray._on_check_concluded(True)
+    assert tray._auto_check_retries == 1
+    retry = tray._auto_check_retry_timer
+    assert retry.parent() is tray
+    assert retry.isSingleShot() and retry.isActive()
+    assert retry.interval() == AUTO_CHECK_RETRY_DELAY_MS
+
+
+def test_failed_manual_check_does_not_retry(tray, monkeypatch):
+    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: None))  # modal guard
+    tray._manual_update_check = True
+    tray._on_round_finished(controller_module.APP_STATE_FAILED,
+                            controller_module.HOLIDAYS_STATE_CURRENT)
+    tray._on_check_concluded(True)  # reads the snapshot, not the live flag
+    assert tray._auto_check_retries == 0
+    assert getattr(tray, "_auto_check_retry_timer", None) is None
+
+
+def test_retries_stop_at_the_cap(tray):
+    tray._manual_update_check = False
+    tray._auto_check_retries = AUTO_CHECK_MAX_RETRIES
+    tray._on_check_concluded(True)
+    assert tray._auto_check_retries == AUTO_CHECK_MAX_RETRIES  # no increment
+    assert getattr(tray, "_auto_check_retry_timer", None) is None
+
+
+# --- update notification flow --------------------------------------------------------
+
+
+def test_auto_notification_respects_ignored_version(tray):
+    tray._manual_update_check = False
+    tray.settings.setValue(APP_CONFIG.IGNORED_UPDATE_VERSION_SETTING_KEY, "9.9.9")
+    popup_calls, _ = _spy(tray, "_show_update_popup")
+    tray._on_app_update_available("9.9.9", "http://x", "")
+    assert popup_calls == []
+
+
+def test_auto_notification_fires_for_new_version(tray, qtbot):
+    """The popup is deferred out of the checker's signal path (a zero-interval
+    timer): _conclude() must be able to finish its check_concluded bookkeeping
+    while nobody is blocking inside a modal dialog."""
+    tray._manual_update_check = False
+    popup_calls, _ = _spy(tray, "_show_update_popup")
+    tray._on_app_update_available("9.9.9", "http://x", "")
+    qtbot.waitUntil(lambda: len(popup_calls) == 1, timeout=5000)
+
+
+def test_manual_notification_ignores_ignored_version(tray, qtbot):
+    tray._manual_update_check = True
+    tray.settings.setValue(APP_CONFIG.IGNORED_UPDATE_VERSION_SETTING_KEY, "9.9.9")
+    popup_calls, _ = _spy(tray, "_show_update_popup")
+    tray._on_app_update_available("9.9.9", "http://x", "")
+    qtbot.waitUntil(lambda: len(popup_calls) == 1, timeout=5000)  # manual always reports
+
+
+def test_update_popup_pending_blocks_duplicate_schedule(tray, qtbot):
+    """Two app_update_available emissions inside one tick (original round +
+    a retry that concluded while the first popup was still pending) must
+    produce exactly one dialog."""
+    tray._manual_update_check = False
+    popup_calls, _ = _spy(tray, "_show_update_popup")
+    tray._on_app_update_available("9.9.9", "http://x", "")
+    tray._on_app_update_available("9.9.9", "http://x", "")
+    qtbot.waitUntil(lambda: len(popup_calls) == 1, timeout=5000)
+    qtbot.wait(50)  # allow any (wrongly) scheduled second popup to fire
+    assert len(popup_calls) == 1
+    tray._update_popup_pending = False  # restore for later tests on this tray
+
+
+def test_check_failed_quiet_while_update_popup_is_open(tray, monkeypatch):
+    """A check failing while the update popup is up must never stack the
+    offline dialog on top of the user's decision - the exact bug where
+    hitting 'remind later' seemed to summon a 'no internet' error."""
+    notified = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: notified.append(a)))
+    # The offline dialog now lives in the round matrix, so drive the round
+    # itself under each guard the old _on_check_failed code honoured.
+    tray._manual_update_check = True  # would normally notify
+    tray._update_dialog_open = True
+    tray._on_round_finished(controller_module.APP_STATE_FAILED,
+                            controller_module.HOLIDAYS_STATE_FAILED)
+    tray._update_dialog_open = False
+    tray._update_popup_pending = True
+    tray._on_round_finished(controller_module.APP_STATE_FAILED,
+                            controller_module.HOLIDAYS_STATE_FAILED)
+    tray._update_popup_pending = False
+    assert notified == []
+
+
+def test_manual_round_notices_share_the_replacement_key(tray, monkeypatch):
+    """Every round report is keyed, so a newer result rewrites the open notice."""
+    notified = _notify_recorder(monkeypatch)
+    _drive_round(tray, controller_module.APP_STATE_CURRENT,
+                 controller_module.HOLIDAYS_STATE_CURRENT)
+    assert notified[0][1].get("key") == controller_module.UPDATE_CHECK_NOTICE_KEY
+
+
+def test_manual_round_notice_yields_to_an_open_update_popup(tray, monkeypatch):
+    """The popup outranks the round report: ANY manual verdict that would have
+    opened a notice instead raises the open popup and stays silent."""
+    notified = _notify_recorder(monkeypatch)
+
+    class _Popup:
+        def __init__(self):
+            self.raised = 0
+
+        def raise_(self):
+            self.raised += 1
+
+        def activateWindow(self):
+            pass
+
+    popup = _Popup()
+    tray._active_update_popup = popup
+    tray._update_dialog_open = True
+    for app_state in (controller_module.APP_STATE_UNAVAILABLE,
+                      controller_module.APP_STATE_CURRENT,
+                      controller_module.APP_STATE_FAILED):
+        tray._manual_update_check = True
+        tray._on_round_finished(app_state, controller_module.HOLIDAYS_STATE_FAILED)
+    tray._update_dialog_open = False
+    tray._active_update_popup = None
+    assert notified == []
+    assert popup.raised == 3  # brought forward once per suppressed notice
+
+
+def test_manual_round_notice_silent_while_popup_pending(tray, monkeypatch):
+    """A popup already scheduled is still a decision the notice must not cover."""
+    notified = _notify_recorder(monkeypatch)
+    tray._active_update_popup = None
+    tray._update_popup_pending = True
+    tray._manual_update_check = True
+    tray._on_round_finished(controller_module.APP_STATE_CURRENT,
+                            controller_module.HOLIDAYS_STATE_CURRENT)
+    tray._update_popup_pending = False
+    assert notified == []
+
+
+def test_update_popup_dismisses_open_round_notice(tray, monkeypatch):
+    """When the popup takes over, the round notice must not sit underneath it."""
+    dismissed = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "dismiss_active_notice",
+                        staticmethod(lambda key: dismissed.append(key) or True))
+    _answer_update_popup(tray, monkeypatch, None)  # popup is dismissed again
+    tray._show_update_popup("9.9.9", "http://x", "")
+    assert dismissed == [controller_module.UPDATE_CHECK_NOTICE_KEY]
+
+
+
+    tray._update_dialog_open = True
+    chosen = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "choose",
+                        staticmethod(lambda *a, **k: chosen.append(a) or None))
+    tray._show_update_popup("9.9.9", "http://x", "")
+    assert chosen == []  # no second dialog while one is open
+
+
+def _answer_update_popup(tray, monkeypatch, choice):
+    """Build the popup's dialog path without a modal loop: exec_centered is the
+    shared present-tail the popup ends with."""
+    def fake_exec_centered(self, parent=None, screen=None):
+        self.choice = choice
+        return 0
+
+    monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered", fake_exec_centered)
+
+
+def test_update_popup_download_choice(tray, monkeypatch):
+    _answer_update_popup(tray, monkeypatch, "دانلود")
+    download_calls, _ = _spy(tray, "_download_update")
+    tray._update_dialog_open = False
+    tray._show_update_popup("9.9.9", "http://x", "sha")
+    assert download_calls == [(("9.9.9", "http://x", "sha"), {})]
+
+
+def test_update_popup_ignore_choice_persists(tray, monkeypatch):
+    _answer_update_popup(tray, monkeypatch, "نادیده گرفتن")
+    tray._show_update_popup("9.9.9", "http://x", "")
+    assert tray.settings.value(APP_CONFIG.IGNORED_UPDATE_VERSION_SETTING_KEY) == "9.9.9"
+
+
+def test_update_popup_dismissed_does_nothing(tray, monkeypatch):
+    _answer_update_popup(tray, monkeypatch, None)
+    download_calls, _ = _spy(tray, "_download_update")
+    tray._show_update_popup("9.9.9", "http://x", "")
+    assert download_calls == []
+    assert tray.settings.value(APP_CONFIG.IGNORED_UPDATE_VERSION_SETTING_KEY) is None
+
+
+def test_update_popup_keeps_a_reference_while_it_runs(tray, monkeypatch):
+    """The reference is what lets a manual arrival RAISE the open popup instead
+    of dropping the result silently; it is cleared in the finally block."""
+    captured = {}
+
+    def fake_exec_centered(self, parent=None, screen=None):
+        captured["dialog"] = tray._active_update_popup
+        self.choice = None
+        return 0
+
+    monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered", fake_exec_centered)
+    tray._show_update_popup("9.9.9", "http://x", "")
+    assert captured["dialog"] is not None
+    assert tray._active_update_popup is None  # released after the round
+
+
+def test_manual_offer_while_popup_open_raises_it(tray):
+    """A manual result arriving while the popup is up must not be dropped -
+    the existing dialog is raised instead of re-offered."""
+
+    class FakePopup:
+        def __init__(self):
+            self.raise_calls = 0
+            self.activate_calls = 0
+
+        def raise_(self):
+            self.raise_calls += 1
+
+        def activateWindow(self):
+            self.activate_calls += 1
+
+    existing = FakePopup()
+    tray._active_update_popup = existing
+    tray._update_dialog_open = True
+    tray._manual_update_check = True
+    tray._on_app_update_available("9.9.9", "http://x", "")
+    assert existing.raise_calls == 1
+    assert existing.activate_calls == 1
+    tray._update_dialog_open = False
+    tray._active_update_popup = None
+    tray._manual_update_check = False
+
+
+def _capture_popup_dialog(tray, monkeypatch, notes=""):
+    """Build the popup without a modal loop; returns the dialog it constructed.
+    The exec call args ride the dialog (_exec_anchor / _exec_screen) so the
+    tray-owned geometry pins can assert both."""
+    captured = {}
+
+    def fake_exec_centered(self, parent=None, screen=None):
+        self._exec_anchor = parent
+        self._exec_screen = screen
+        captured["dialog"] = self
+        self.choice = None
+        return 0
+
+    monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered", fake_exec_centered)
+    tray._show_update_popup("9.9.9", "http://x", "", notes)
+    return captured["dialog"]
+
+
+def test_update_popup_is_tray_owned_not_parked_in_an_active_window(tray, monkeypatch):
+    """(Bug 2) Reported repro: the update ask centered on the ACTIVE window -
+    with the calendar popup up, it landed inside its 305px card. The popup is
+    tray-owned: parent AND center anchor are None, so whatever window happens
+    to be active decides nothing about its geometry - and with no parent
+    chain, only ApplicationModal modality blocks anything."""
+    from PySide6.QtWidgets import QWidget
+    foreign = QWidget()
+    foreign.show()
+    try:
+        dialog = _capture_popup_dialog(tray, monkeypatch)
+        assert dialog.parent() is None
+        assert dialog._exec_anchor is None
+        assert dialog._exec_screen == tray._tray_screen()
+        assert dialog.windowModality() == Qt.WindowModality.ApplicationModal
+    finally:
+        foreign.close()
+
+
+def test_update_popup_centers_on_the_tray_screen(tray, monkeypatch):
+    """Multi-monitor: the “screen” handed to the present-tail is whatever the
+    tray icon's own geometry resolves to, so the ask presents on the monitor
+    the taskbar actually occupies - not always the primary."""
+    fake = _FakeScreen(QRect(2000, 0, 1920, 1040))
+    monkeypatch.setattr(tray, "_tray_screen", lambda: fake)
+    dialog = _capture_popup_dialog(tray, monkeypatch)
+    assert dialog._exec_anchor is None
+    assert dialog._exec_screen is fake
+
+
+def test_manual_popup_with_holiday_refresh_carries_extra_line(tray, monkeypatch):
+    """The popup gains one extra line when the same manual round refreshed
+    the holiday file - the report covers the whole round."""
+    tray._round_was_manual = True
+    tray._round_holidays_state = controller_module.HOLIDAYS_STATE_UPDATED
+    dialog = _capture_popup_dialog(tray, monkeypatch)
+    assert dialog.detail_label.text() == "فایل تعطیلات نیز به‌روزرسانی شد."
+
+
+def test_auto_popup_without_holiday_refresh_has_no_extra_line(tray, monkeypatch):
+    tray._round_was_manual = False
+    tray._round_holidays_state = controller_module.HOLIDAYS_STATE_UPDATED
+    dialog = _capture_popup_dialog(tray, monkeypatch)
+    assert dialog.detail_label.text() == ""
+
+
+def test_update_popup_shows_the_release_notes(tray, monkeypatch):
+    """The offer carries the changelog the checker reduced from the release
+    body, under its own heading - the download decision is informed before the
+    asset is fetched."""
+    dialog = _capture_popup_dialog(tray, monkeypatch,
+                                   notes="Added the portable updater\nFixed a typo")
+    assert strip_marks(dialog.detail_label.text()).split("\n") == [
+        "تغییرات این نسخه:", "Added the portable updater", "Fixed a typo"]
+
+
+def test_update_popup_notes_scroll_instead_of_growing_the_card(tray, monkeypatch):
+    """A release's notes are prose of unknown length: the card keeps its height
+    and the box scrolls past the notes' line budget instead of walking off the
+    work area. The text past the cap stays reachable - the label keeps its full
+    height inside a shorter viewport, which is what makes the rail appear."""
+    notes = "\n".join(f"line {i}" for i in range(14))
+    dialog = _capture_popup_dialog(tray, monkeypatch, notes=notes)
+    assert dialog._detail_line_cap == controller_module.RELEASE_NOTES_MAX_LINES + 2
+    scroll = dialog._event_preview_scroll
+    assert scroll is not None
+    assert dialog.detail_label.height() > scroll.height()
+
+    dialog.show()
+    QApplication.processEvents()
+    bar = scroll.verticalScrollBar()
+    try:
+        assert bar.maximum() > 0
+        assert dialog.height() < 520
+        bar.setValue(bar.maximum())
+        assert bar.value() == bar.maximum()
+    finally:
+        dialog.close()
+
+
+def test_update_popup_short_notes_fit_without_a_rail(tray, monkeypatch):
+    """Two lines of notes are not a scroll: the box is exactly as tall as the
+    text, the rail stays unneeded, and the card reads like any other offer."""
+    dialog = _capture_popup_dialog(tray, monkeypatch, notes="One change\nAnother")
+    scroll = dialog._event_preview_scroll
+    assert scroll is not None
+    assert scroll.height() == dialog.detail_label.height()
+
+    dialog.show()
+    QApplication.processEvents()
+    try:
+        assert not scroll.verticalScrollBar().isVisible()
+    finally:
+        dialog.close()
+
+
+def test_update_popup_notes_and_holiday_line_share_the_box(tray, monkeypatch):
+    """One manual round can bring both: the notes and the holiday refresh."""
+    tray._round_was_manual = True
+    tray._round_holidays_state = controller_module.HOLIDAYS_STATE_UPDATED
+    dialog = _capture_popup_dialog(tray, monkeypatch, notes="Changes")
+    assert strip_marks(dialog.detail_label.text()).split("\n") == [
+        "تغییرات این نسخه:", "Changes", "فایل تعطیلات نیز به‌روزرسانی شد."]
+
+
+def test_popup_without_notes_keeps_the_plain_detail_box(tray, monkeypatch):
+    dialog = _capture_popup_dialog(tray, monkeypatch)
+    assert dialog._event_preview_scroll is None
+    assert dialog._detail_line_cap is None
+
+
+def test_download_update_wires_dialog_and_installer(tray, monkeypatch):
+    """The dialog cancel signal must be wired to cancel_download and the
+    download must target the asset's own release name (the offer URL's
+    basename) - a reused copy is the file the release shipped, never a
+    renamed stand-in."""
+    canceled_slots = []
+
+    class FakeDialog:
+        def __init__(self, version, parent=None, screen=None):
+            self.version = version
+            self.screen = screen
+            self.shown = False
+            self.dismissed = False
+            self.size = (340, 120)  # what adjustSize() would measure on the card
+            # The tray-owned card sizes itself (adjustSize) then centers on the
+            # screen before show - no parent, no active-window placement.
+            self.geometry_calls = []
+            self.canceled = type("Signal", (), {
+                "connect": staticmethod(lambda slot: canceled_slots.append(slot))})()
+
+        def adjustSize(self):
+            self.geometry_calls.append("adjustSize")
+
+        def width(self):
+            return self.size[0]
+
+        def height(self):
+            return self.size[1]
+
+        def move(self, x, y):
+            self.geometry_calls.append("move")
+            self.last_move = (x, y)
+
+        def show(self):
+            self.shown = True
+            # Recorded so an edit cannot slide show() past the centering move.
+            self.geometry_calls.append("show")
+
+        def dismiss(self):
+            self.dismissed = True
+
+    monkeypatch.setattr(controller_module, "DownloadUpdateDialog", FakeDialog)
+    fake_geo = QRect(2000, 0, 1920, 1040)
+    fake_screen = _FakeScreen(fake_geo)
+    screen_calls = []
+
+    def _counted_screen():
+        screen_calls.append(1)
+        return fake_screen
+
+    monkeypatch.setattr(tray, "_tray_screen", _counted_screen)
+    download_calls = []
+    monkeypatch.setattr(tray.update_checker, "download_update",
+                        lambda url, dest, sha, ver:
+                        download_calls.append((url, dest, sha, ver)) or True)
+
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", "sha")
+
+    assert len(download_calls) == 1
+    url, dest, sha, ver = download_calls[0]
+    assert ver == "1.4.1"
+    assert dest.name == "ShamsiTraySetup-1.4.1.exe"
+    # The Downloads dir is missing in this container; the app falls back to
+    # the (temp) user-data dir rather than failing.
+    from pathlib import Path
+
+    fallback = dest.parent == Path.home() / "Downloads" or dest.parent == APP_CONFIG.USER_DATA_DIR
+    assert fallback
+    assert canceled_slots == [tray.update_checker.cancel_download]
+    # size-truth first: adjustSize, then centered on the tray's screen, shown last.
+    assert tray._download_dialog.geometry_calls == ["adjustSize", "move", "show"]
+    assert tray._download_dialog.last_move == (fake_geo.center().x() - 340 // 2,
+                                               fake_geo.center().y() - 120 // 2)
+    assert tray._download_dialog is not None  # dialog kept for progress updates
+    # The card received the tray's screen so it can narrow itself to it -
+    # and one round makes one screen decision, so narrowing and centering
+    # can never disagree about which work area they serve.
+    assert screen_calls == [1]
+    assert tray._download_dialog.screen == fake_screen
+    tray._close_download_dialog()
+    assert tray._download_dialog is None
+
+
+def test_download_progress_forwards_to_dialog(tray):
+    class FakeDialog:
+        def __init__(self):
+            self.updates = []
+
+        def set_progress(self, received, total):
+            self.updates.append((received, total))
+
+    tray._download_dialog = FakeDialog()
+    tray._on_download_progress(25, 100)
+    assert tray._download_dialog.updates == [(25, 100)]
+
+
+def test_update_downloaded_runs_installer_on_confirm(tray, monkeypatch):
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: True))
+    opened = []
+    monkeypatch.setattr(controller_module.QDesktopServices, "openUrl",
+                        staticmethod(lambda url: opened.append(url)))
+    tray._download_dialog = None
+    tray._on_update_downloaded("/tmp/ShamsiTraySetup-9.9.9.exe", "9.9.9")
+    assert len(opened) == 1
+    assert opened[0].toString().endswith("ShamsiTraySetup-9.9.9.exe")
+    assert tray._download_dialog is None
+
+
+def test_update_downloaded_deferred_on_decline(tray, monkeypatch):
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: False))
+    opened = []
+    monkeypatch.setattr(controller_module.QDesktopServices, "openUrl",
+                        staticmethod(lambda url: opened.append(url)))
+    tray._on_update_downloaded("/tmp/installer.exe", "9.9.9")
+    assert opened == []  # installer NOT launched without consent
+
+
+# --- portable flavor: the downloaded zip stages through the updater --------------
+
+
+def test_update_downloaded_portable_stages_and_quits_after_launch(
+        tray, monkeypatch):
+    """The portable fork renames the file to its identity: quit is the LAST
+    step, after stage_and_launch returned - i.e. only once the OS accepted
+    the updater launch. The order here is the whole safety property."""
+    order = []
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: True))
+    monkeypatch.setattr(controller_module.portable_update,
+                        "stage_and_launch",
+                        lambda app_dir, zip_path, version: order.append(
+                            ("stage", str(app_dir), str(zip_path), version)))
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: order.append("quit")))
+    tray._on_update_downloaded(
+        r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9")
+
+    assert order == [("stage", r"D:\ShamsiTrayPortable",
+                      r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9"),
+                     "quit"]
+
+
+def test_update_downloaded_portable_decline_never_stages(tray, monkeypatch):
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: False))
+
+    def must_not_stage(*a, **k):
+        raise AssertionError("a declined apply must never stage anything")
+
+    monkeypatch.setattr(controller_module.portable_update, "stage_and_launch",
+                        must_not_stage)
+    quits = []
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: quits.append(True)))
+    tray._on_update_downloaded(
+        r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9")
+
+    assert quits == []
+
+
+def test_update_downloaded_portable_failure_notifies_and_stays(
+        tray, monkeypatch):
+    """A refused staging never kills the app: the themed notice carries the
+    reason and quit is never reached. The user hears the module's Persian
+    sentence; the technical fact (paths, errno text) stays in the log."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: True))
+    monkeypatch.setattr(
+        controller_module.portable_update, "stage_and_launch",
+        lambda *a, **k: (_ for _ in ()).throw(
+            controller_module.portable_update.PortableApplyError(
+                "بروزرسانی آغاز نشد. لطفاً دوباره تلاش کنید.",
+                "temp updater copy could not be staged (locked file)")))
+
+    notices = []
+    monkeypatch.setattr(
+        controller_module.ConfirmDialog, "notify",
+        staticmethod(
+            lambda parent, title, msg, detail='', **k:
+            notices.append((title, msg, detail, k))))
+
+    quits = []
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: quits.append(True)))
+    tray._on_update_downloaded(
+        r"C:\Downloads\ShamsiTrayPortable-9.9.9.zip", "9.9.9")
+
+    assert len(notices) == 1
+    title, msg, detail, kwargs = notices[0]
+    assert msg == "بروزرسانی اعمال نشد."
+    assert detail == "بروزرسانی آغاز نشد. لطفاً دوباره تلاش کنید."
+    assert kwargs.get("danger") is True
+    assert kwargs.get("key") == controller_module.PORTABLE_APPLY_NOTICE_KEY
+    assert quits == []
+
+
+def test_download_failed_canceled_is_quiet(tray, monkeypatch):
+    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: pytest.fail("must not notify")))
+    opened = []
+    monkeypatch.setattr(controller_module.QDesktopServices, "openUrl",
+                        staticmethod(lambda url: opened.append(url)))
+    tray._on_download_failed("canceled")
+    assert opened == []
+
+
+def test_download_failed_shows_error_without_opening_releases(tray, monkeypatch):
+    """UPD-8: the failure notice is themed and informative; no browser opens."""
+    notified = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: notified.append(a)))
+    opened = []
+    monkeypatch.setattr(controller_module.QDesktopServices, "openUrl",
+                        staticmethod(lambda url: opened.append(url)))
+    tray._on_download_failed("network exploded")
+    assert len(notified) == 1
+    assert opened == []  # the release page is no longer auto-opened
+
+
+def test_holidays_updated_refreshes_calendar_and_tray(tray, monkeypatch):
+    set_calls, _ = _spy(tray.calendar_widget, "set_holidays")
+    icon_calls, _ = _spy(tray, "update_tray_icon")
+    tray._on_holidays_updated()
+    assert len(set_calls) == 1
+    assert len(icon_calls) == 1
+    assert tray.holidays_cache  # re-resolved from the (seeded) store
+
+
+def test_holidays_updated_reappear_in_the_open_gallery(tray, qtbot):
+    """A holiday store swap re-renders an OPEN gallery's preview the way a
+    fresh show starts: the renderer re-reads its stores and the current
+    preview re-presents in place (a cold gallery starts a fresh session on
+    its next show, so only a visible one is asked)."""
+    tray._open_theme_gallery()
+    window = tray.theme_gallery_window
+    qtbot.addWidget(window)
+    renders, _ = _spy(window.calendar_panel.shot_view, "set_render")
+    assert len(renders) == 0  # the builder's own render predates the spy
+    tray._on_holidays_updated()
+    assert len(renders) == 1
+
+
+def test_store_commit_reappears_in_the_open_gallery(tray, qtbot):
+    """An event commit rides the store hook into the open gallery: the panel
+    was already painted from the old store, so the settled store must
+    re-render it without waiting for another card click."""
+    tray._open_theme_gallery()
+    window = tray.theme_gallery_window
+    qtbot.addWidget(window)
+    renders, _ = _spy(window.calendar_panel.shot_view, "set_render")
+    tray.add_user_event(jdatetime.date.today(), "یک رویداد گالری")
+    assert len(renders) == 1
+
+
+def _notify_recorder(monkeypatch):
+    notified = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: notified.append((a, k))))
+    return notified
+
+
+def _notice(notified):
+    """First notify() body: (parent, title, message, **kw)."""
+    return notified[0][0][2]
+
+
+def _drive_round(tray, app_state, holidays_state, manual=True):
+    """End one round exactly as the checker does: round_finished, then the
+    conclusion signal."""
+    tray._manual_update_check = manual
+    tray._on_round_finished(app_state, holidays_state)
+    tray._on_check_concluded(app_state in (controller_module.APP_STATE_FAILED,
+                                           controller_module.APP_STATE_UNAVAILABLE))
+
+
+def test_manual_round_current_updated_notifies_holiday_refresh(tray, monkeypatch):
+    notified = _notify_recorder(monkeypatch)
+    _drive_round(tray, controller_module.APP_STATE_CURRENT,
+                 controller_module.HOLIDAYS_STATE_UPDATED)
+    assert len(notified) == 1
+    assert "فایل تعطیلات به‌روزرسانی شد." in _notice(notified)
+
+
+def test_manual_round_current_current_reports_both_current(tray, monkeypatch):
+    notified = _notify_recorder(monkeypatch)
+    _drive_round(tray, controller_module.APP_STATE_CURRENT,
+                 controller_module.HOLIDAYS_STATE_CURRENT)
+    assert len(notified) == 1
+    assert "برنامه و فایل تعطیلات بروز است." in _notice(notified)
+
+
+def test_manual_round_current_failed_says_holiday_check_failed(tray, monkeypatch):
+    """The false "up to date": a failed holiday fetch must not be reported as
+    the app AND holiday file being current."""
+    notified = _notify_recorder(monkeypatch)
+    _drive_round(tray, controller_module.APP_STATE_CURRENT,
+                 controller_module.HOLIDAYS_STATE_FAILED)
+    assert len(notified) == 1
+    assert "بررسی فایل تعطیلات ناموفق بود" in _notice(notified)
+
+
+def test_manual_round_unavailable_says_download_impossible(tray, monkeypatch):
+    notified = _notify_recorder(monkeypatch)
+    _drive_round(tray, controller_module.APP_STATE_UNAVAILABLE,
+                 controller_module.HOLIDAYS_STATE_CURRENT)
+    assert len(notified) == 1
+    assert "دانلود امن آن ممکن نیست" in _notice(notified)
+    assert notified[0][1].get("danger") is True
+
+
+def test_manual_round_failed_updated_reports_both_halves(tray, monkeypatch):
+    notified = _notify_recorder(monkeypatch)
+    _drive_round(tray, controller_module.APP_STATE_FAILED,
+                 controller_module.HOLIDAYS_STATE_UPDATED)
+    assert len(notified) == 1
+    assert "فایل تعطیلات به‌روزرسانی شد، اما بررسی برنامه ناموفق بود." in _notice(notified)
+
+
+def test_manual_round_failed_failed_keeps_the_offline_dialog(tray, monkeypatch):
+    notified = _notify_recorder(monkeypatch)
+    _drive_round(tray, controller_module.APP_STATE_FAILED,
+                 controller_module.HOLIDAYS_STATE_FAILED)
+    assert len(notified) == 1
+    assert "اینترنت را بررسی کنید" in _notice(notified)
+
+
+def test_automatic_round_is_silent_whatever_happens(tray, monkeypatch):
+    notified = _notify_recorder(monkeypatch)
+    for holidays in (controller_module.HOLIDAYS_STATE_UPDATED,
+                     controller_module.HOLIDAYS_STATE_CURRENT,
+                     controller_module.HOLIDAYS_STATE_FAILED):
+        _drive_round(tray, controller_module.APP_STATE_CURRENT, holidays, manual=False)
+    assert notified == []
+
+
+def test_update_found_round_defers_to_the_popup(tray, monkeypatch):
+    """The popup itself carries the report - the round must not message twice."""
+    notified = _notify_recorder(monkeypatch)
+    _drive_round(tray, controller_module.APP_STATE_UPDATE_FOUND,
+                 controller_module.HOLIDAYS_STATE_UPDATED)
+    assert notified == []
+
+
+def test_skipped_round_never_messages(tray, monkeypatch):
+    """A quiet holidays-only refresh is background traffic: no report, ever."""
+    notified = _notify_recorder(monkeypatch)
+    _drive_round(tray, controller_module.APP_STATE_SKIPPED,
+                 controller_module.HOLIDAYS_STATE_FAILED)
+    assert notified == []
+
+
+def test_manual_press_behind_a_quiet_refresh_is_queued_then_runs(tray, monkeypatch):
+    """Pressing «بررسی بروزرسانی» during the holidays-only refresh must not be
+    swallowed: the full check starts (and is flagged manual) the moment the
+    refresh concludes."""
+    monkeypatch.setattr(type(tray.update_checker), "round_kind",
+                        property(lambda self: "holidays"))
+    monkeypatch.setattr(tray.update_checker, "check", lambda: False)
+    tray._manual_update_check = False
+    tray._check_for_updates(manual=True)
+    assert tray._manual_update_check is False       # never marked manual
+    assert tray._queued_full_check_after_holidays is True
+    # The busy round is over: the queued press now starts a full round.
+    monkeypatch.setattr(type(tray.update_checker), "round_kind",
+                        property(lambda self: "full"))
+    monkeypatch.setattr(tray.update_checker, "check", lambda: True)
+    tray._on_round_finished(controller_module.APP_STATE_SKIPPED,
+                            controller_module.HOLIDAYS_STATE_CURRENT)
+    assert tray._queued_full_check_after_holidays is False
+    assert tray._manual_update_check is True        # the queued press is honoured
+
+
+def test_press_during_a_full_round_marks_that_round_manual(tray, monkeypatch):
+    """The first minute after launch used to be a dead click: the scheduled
+    round was running, so the press did nothing and the button looked broken."""
+    monkeypatch.setattr(type(tray.update_checker), "round_kind",
+                        property(lambda self: "full"))
+    monkeypatch.setattr(tray.update_checker, "check", lambda: False)
+    tray._manual_update_check = False
+    tray._check_for_updates(manual=True)
+    assert tray._manual_update_check is True
+
+
+def test_no_updates_auto_is_silent(tray, monkeypatch):
+    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: pytest.fail("must not notify")))
+    tray._on_no_updates()
+
+
+def test_check_failed_auto_is_silent(tray, monkeypatch):
+    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: pytest.fail("must not notify")))
+    tray._on_check_failed("network")
+
+
+def test_manual_check_flag_not_set_when_check_is_noop(tray, monkeypatch):
+    """An AUTO call landing on a no-op check() must never flag the in-flight
+    round as manual - a silent round would then report like a pressed one."""
+    monkeypatch.setattr(tray.update_checker, "check", lambda: False)
+    tray._manual_update_check = False
+    tray._check_for_updates(manual=False)
+    assert tray._manual_update_check is False
+
+
+# --- quiet holiday retry and round bookkeeping --------------------------------------
+
+
+def _armed_deferrals(tray):
+    """The tray's own deferral timers that are counting down right now.
+
+    The retries ride ``_defer`` (a single-shot CHILD timer parked on the
+    tray), so a round that schedules nothing leaves this empty - a static
+    ``QTimer.singleShot`` would leave nothing to look at at all."""
+    names = ("_auto_check_retry_timer", "_holiday_retry_timer")
+    timers = {name: getattr(tray, name, None) for name in names}
+    return {name: timer for name, timer in timers.items()
+            if timer is not None and timer.isActive()}
+
+
+def test_round_finished_holiday_failure_schedules_quiet_retry(tray):
+    """A failed holiday fetch arms its own quiet retry (holidays only - it
+    never re-runs the app check, re-pops the popup or stamps)."""
+    tray._manual_update_check = False
+    tray._holiday_retries = 0
+    tray._on_round_finished(controller_module.APP_STATE_CURRENT,
+                            controller_module.HOLIDAYS_STATE_FAILED)
+    assert tray._holiday_retries == 1
+    quiet = tray._holiday_retry_timer
+    assert quiet.parent() is tray
+    assert quiet.isSingleShot() and quiet.isActive()
+    assert quiet.interval() == HOLIDAY_RETRY_DELAY_MS
+
+
+def test_holiday_retry_cap_is_respected(tray):
+    tray._manual_update_check = False
+    tray._holiday_retries = HOLIDAY_RETRY_MAX_ATTEMPTS
+    tray._on_round_finished(controller_module.APP_STATE_FAILED,
+                            controller_module.HOLIDAYS_STATE_FAILED)
+    assert tray._holiday_retries == HOLIDAY_RETRY_MAX_ATTEMPTS
+    assert _armed_deferrals(tray) == {}
+
+
+def test_holiday_retry_not_armed_after_manual_round(tray, monkeypatch):
+    """The user already saw the «ناموفق بود» message and can press again; no
+    quiet retry runs behind their back."""
+    notified = _notify_recorder(monkeypatch)
+    tray._manual_update_check = True
+    tray._holiday_retries = 0
+    tray._on_round_finished(controller_module.APP_STATE_CURRENT,
+                            controller_module.HOLIDAYS_STATE_FAILED)
+    assert tray._holiday_retries == 0
+    assert _armed_deferrals(tray) == {}
+    assert len(notified) == 1  # the failure was reported as usual
+
+
+def test_holiday_retry_success_resets_counter(tray):
+    tray._holiday_retries = 2
+    tray._on_round_finished(controller_module.APP_STATE_SKIPPED,
+                            controller_module.HOLIDAYS_STATE_UPDATED)
+    assert tray._holiday_retries == 0
+
+
+def test_holiday_retry_suppressed_when_auto_check_disabled(tray):
+    """The quiet retry is background network traffic - a user who switched
+    «بررسی خودکار بروزرسانی» off must not get up to three retries per session
+    behind their back."""
+    tray.settings.setValue(APP_CONFIG.UPDATE_CHECK_ENABLED_SETTING_KEY, False)
+    tray._manual_update_check = False
+    tray._holiday_retries = 0
+    tray._on_round_finished(controller_module.APP_STATE_SKIPPED,
+                            controller_module.HOLIDAYS_STATE_FAILED)
+    assert tray._holiday_retries == 0
+    assert _armed_deferrals(tray) == {}
+
+
+def test_retry_holiday_check_dropped_when_auto_check_disabled(tray, monkeypatch):
+    """A retry armed BEFORE the toggle changed is dropped when it fires,
+    instead of firing background traffic anyway."""
+    tray.settings.setValue(APP_CONFIG.UPDATE_CHECK_ENABLED_SETTING_KEY, False)
+    calls, _ = _spy(tray.update_checker, "check_holidays")
+    tray._retry_holiday_check()
+    assert calls == []
+
+
+def test_retry_holiday_check_starts_a_holidays_only_round(tray):
+    calls, _ = _spy(tray.update_checker, "check_holidays")
+    tray._retry_holiday_check()
+    assert len(calls) == 1
+
+
+def test_skipped_round_without_queued_manual_starts_nothing(tray):
+    """The quiet refresh only releases a queued full check when a manual press
+    actually queued one; ordinary retry rounds end without side effects."""
+    check_calls, _ = _spy(tray.update_checker, "check")
+    tray._on_round_finished(controller_module.APP_STATE_SKIPPED,
+                            controller_module.HOLIDAYS_STATE_UPDATED)
+    assert check_calls == []
+
+
+def test_unavailable_round_never_stamps_last_check(tray):
+    """An UNAVAILABLE round concludes as failed for bookkeeping: no clean
+    «last checked» stamp, so the release is re-checked instead of waiting out
+    the 24h gate."""
+    tray._auto_check_retries = 0
+    _drive_round(tray, controller_module.APP_STATE_UNAVAILABLE,
+                 controller_module.HOLIDAYS_STATE_CURRENT, manual=False)
+    stamped = tray.settings.value(APP_CONFIG.LAST_UPDATE_CHECK_SETTING_KEY, 0, type=int)
+    assert stamped == 0
+    assert tray._auto_check_retries == 1  # bounded retry, like a failed round
+    assert tray._auto_check_retry_timer.isActive()
+    assert tray._auto_check_retry_timer.interval() == AUTO_CHECK_RETRY_DELAY_MS
+
+
+# --- tray icon rendering --------------------------------------------------------------
+
+
+def test_update_tray_icon_force_sets_icon_and_tooltip(tray):
+    tray.update_tray_icon(force=True)
+    assert not tray.icon().isNull()
+    tooltip = tray.toolTip()
+    assert tooltip  # weekday + date + Persian month line
+
+
+def test_update_tray_icon_without_force_skips_same_day(tray):
+    tray.update_tray_icon(force=True)
+    tray.calendar_widget.current_date = jdatetime.date.today()
+    icon_calls, _ = _spy(tray, "setIcon")
+    tray.update_tray_icon(force=False)
+    assert icon_calls == []
+
+
+def _pin_tray_day(tray, monkeypatch, *, with_event=False, with_holiday=False):
+    """Freeze the tray's date to a weekday-fixed day and dress (or strip) its
+    events and holidays, so the glyph-color branch under test is the only
+    thing the repaint can see. Monday keeps the inline Friday clause inert:
+    instead of depending on which weekday the host runs on."""
+    today = jdatetime.date(1405, 8, 4)  # 2026-10-26, a Monday
+    monkeypatch.setattr(controller_module.jdatetime.date, "today",
+                        staticmethod(lambda: today))
+    monkeypatch.setattr(controller_module, "events_on_date",
+                        (lambda _events, _date: [("k", {"text": "تست"})])
+                        if with_event else (lambda _events, _date: []))
+    tray.holidays_cache = ({today.year: {(today.month, today.day): ["دست‌ساز"]}}
+                           if with_holiday else {})
+    return today
+
+
+def _record_tray_color(monkeypatch):
+    """Record the color each tray repaint hands the pixmap helper, while the
+    real pixmap is still produced so the icon stays real."""
+    calls = []
+    real = controller_module.create_tray_pixmap
+
+    def recorder(day_str, color):
+        calls.append(color)
+        return real(day_str, color)
+
+    monkeypatch.setattr(controller_module, "create_tray_pixmap", recorder)
+    return calls
+
+
+def test_tray_glyph_polarity_follows_the_taskbar_not_the_palette(tray, monkeypatch):
+    """The strip below the glyph decides its polarity. A light theme with a
+    dark taskbar keeps the white glyph - the old palette-descended rule gave
+    it black on the dark strip it cannot read on."""
+    _pin_tray_day(tray, monkeypatch)
+    colors = _record_tray_color(monkeypatch)
+
+    monkeypatch.setattr(tray.theme_backend, "taskbar_uses_light", lambda: False)
+    tray.update_tray_icon(force=True)
+    assert colors[-1] == APP_CONFIG.TRAY_ICON_DARK_COLOR
+
+    APP_CONFIG.set_theme(APP_CONFIG.SYSTEM_LIGHT_THEME)  # palette no longer consulted
+    try:
+        monkeypatch.setattr(tray.theme_backend, "taskbar_uses_light", lambda: True)
+        tray.update_tray_icon(force=True)
+        assert colors[-1] == APP_CONFIG.TRAY_ICON_LIGHT_COLOR
+    finally:
+        APP_CONFIG.set_theme(APP_CONFIG.Theme.DARK)
+
+
+@pytest.mark.parametrize("state_kwargs,palette_key", [
+    (dict(with_event=True), "ACCENT_COLOR"),
+    (dict(with_holiday=True), "HOLIDAY_COLOR"),
+], ids=["event ink", "holiday ink"])
+def test_tray_borrowed_ink_clears_the_taskbar_ground(
+        tray, monkeypatch, state_kwargs, palette_key):
+    """Event and holiday days borrow the palette's ink, but the glyph is
+    drawn on the TASKBAR: the ink is nudged through legible_on() against the
+    nominal ground the verdict named, instead of landing pastel-on-pastel on
+    a light strip."""
+    from core.app_controller import (NOMINAL_TASKBAR_DARK_GROUND,
+                                     NOMINAL_TASKBAR_LIGHT_GROUND)
+    from utils.ui_helpers import legible_on
+
+    _pin_tray_day(tray, monkeypatch, **state_kwargs)
+    colors = _record_tray_color(monkeypatch)
+
+    monkeypatch.setattr(tray.theme_backend, "taskbar_uses_light", lambda: False)
+    tray.update_tray_icon(force=True)
+    assert colors[-1] == legible_on(APP_CONFIG.current_palette[palette_key],
+                                    NOMINAL_TASKBAR_DARK_GROUND)
+
+    monkeypatch.setattr(tray.theme_backend, "taskbar_uses_light", lambda: True)
+    tray.update_tray_icon(force=True)
+    assert colors[-1] == legible_on(APP_CONFIG.current_palette[palette_key],
+                                    NOMINAL_TASKBAR_LIGHT_GROUND)
+
+
+def test_tray_repaint_asks_the_backend_for_the_ground(tray, monkeypatch):
+    """The tray asks its own backend on every forced repaint, so a live mode
+    change is picked up without any extra wiring."""
+    from tests.fake_theme import FakeThemeBackend
+
+    _pin_tray_day(tray, monkeypatch)
+    monkeypatch.setattr(tray, "theme_backend", FakeThemeBackend())
+    tray.update_tray_icon(force=True)
+    assert tray.theme_backend.taskbar_reads == 1
+
+
+def test_tray_date_is_logged_not_blank(tray):
+    """jdatetime renders itself as "" under an empty format spec, so the refresh
+    used to log «new date: » with nothing after it — once a minute, forever.
+
+    The record is captured on the module logger itself, the way the other
+    logging tests in the suite do, instead of filtering every logger's output
+    by message text.
+    """
+    import logging
+
+    messages = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            messages.append(record.getMessage())
+
+    module_logger = logging.getLogger("core.app_controller")
+    capture = Capture()
+    module_logger.addHandler(capture)
+    try:
+        tray.update_tray_icon(force=True)
+    finally:
+        module_logger.removeHandler(capture)
+
+    logged = [m for m in messages if "Updating tray icon for new date" in m]
+    assert logged
+    assert all(m.rstrip().endswith(str(jdatetime.date.today())) for m in logged)
+
+
+def test_tray_tooltip_includes_user_event(tray):
+    today = jdatetime.date.today()
+    tray.add_user_event(today, "doctor appointment", "none", False)
+    tray.update_tray_icon(force=True)
+    assert "doctor appointment" in tray.toolTip()
+    assert "رویداد:" in tray.toolTip()
+    # cleanup
+    tray.remove_user_event(today)
+
+
+def test_tray_tooltip_lists_every_event_on_the_day(tray):
+    """A one-time and a monthly event on the same date are both listed.
+
+    Only the priority winner used to be shown, so the monthly one looked absent
+    even though it was stored and editable."""
+    today = jdatetime.date.today()
+    # Two adds of DIFFERENT recurrences on one date: they coexist, which is the
+    # case the tooltip has to survive.
+    tray.add_user_event(today, "doctor appointment", "none", False)
+    tray.add_user_event(today, "monthly bill", "monthly", False)
+    tray.update_tray_icon(force=True)
+    tooltip = tray.toolTip()
+    assert "doctor appointment" in tooltip
+    assert "monthly bill" in tooltip
+    assert "رویدادها:" in tooltip
+
+
+def test_tray_tooltip_stays_singular_for_one_event(tray):
+    """The plural header is for 2+ only; a single event keeps «رویداد:»."""
+    today = jdatetime.date.today()
+    tray.add_user_event(today, "lunch", "none", False)
+    tray.update_tray_icon(force=True)
+    tooltip = tray.toolTip()
+    assert "رویداد:" in tooltip
+    assert "رویدادها:" not in tooltip
+
+
+def test_tray_tooltip_includes_holiday_reason(tray, monkeypatch):
+    """Pick a real holiday date from the cache; the tooltip lists its reasons."""
+    holiday_date, reasons = None, None
+    for year, entries in tray.holidays_cache.items():
+        for (month, day), texts in entries.items():
+            if texts:
+                holiday_date = jdatetime.date(year, month, day)
+                reasons = texts
+                break
+        if holiday_date:
+            break
+    assert holiday_date is not None
+
+    real_today = jdatetime.date.today
+    monkeypatch.setattr(controller_module.jdatetime.date, "today",
+                        staticmethod(lambda: holiday_date))
+    try:
+        tray.update_tray_icon(force=True)
+    finally:
+        monkeypatch.setattr(controller_module.jdatetime.date, "today",
+                            staticmethod(real_today))
+    tooltip = tray.toolTip()
+    assert "تعطیلی:" in tooltip
+    assert reasons[0] in tooltip
+
+
+def test_tray_tooltip_plain_day_has_no_sections(tray, monkeypatch):
+    """A day with no event/holiday/friday must not carry special sections."""
+    plain = None
+    for day in range(1, 28):
+        candidate = jdatetime.date(1405, 7, day)
+        matched_holiday = tray.holidays_cache.get(1405, {}).get((7, day))
+        if not matched_holiday and candidate.weekday() != 6:
+            plain = candidate
+            break
+    assert plain is not None
+    real_today = jdatetime.date.today
+    monkeypatch.setattr(controller_module.jdatetime.date, "today",
+                        staticmethod(lambda: plain))
+    try:
+        tray.update_tray_icon(force=True)
+    finally:
+        monkeypatch.setattr(controller_module.jdatetime.date, "today",
+                            staticmethod(real_today))
+    tooltip = tray.toolTip()
+    assert "تعطیلی:" not in tooltip
+    assert "رویداد:" not in tooltip
+
+
+# --- timers & system events ------------------------------------------------------------
+
+
+def test_midnight_timer_scheduled_and_rescheduled(tray):
+    tray.schedule_next_midnight_check()
+    timer = tray._midnight_timer
+    assert timer.isActive()
+    assert timer.isSingleShot()
+    tray.schedule_next_midnight_check()
+    assert tray._midnight_timer is timer  # re-aimed, never replaced
+    assert timer.isActive()
+
+
+def test_midnight_trigger_refreshes_everything(tray):
+    go_calls, _ = _spy(tray.calendar_widget, "go_to_today")
+    icon_calls, _ = _spy(tray, "update_tray_icon")
+    tray._on_midnight_timer_triggered()
+    assert len(go_calls) == 1
+    assert len(icon_calls) == 1
+    assert tray._midnight_timer.isActive()  # next midnight scheduled
+
+
+def test_midnight_trigger_refreshes_the_manager(tray):
+    """R2: the manager's expired/spent verdicts were decided against the
+    previous day, so midnight asks an open manager to rebuild its rows even
+    when the cleanup above found nothing to remove."""
+    calls, _ = _spy(tray, "_refresh_event_manager")
+    tray._on_midnight_timer_triggered()
+    assert len(calls) == 1
+
+
+def test_system_time_change_refreshes_and_reschedules(tray):
+    go_calls, _ = _spy(tray.calendar_widget, "go_to_today")
+    icon_calls, _ = _spy(tray, "update_tray_icon")
+    tray._handle_system_time_change()
+    assert len(go_calls) == 1
+    assert len(icon_calls) == 1
+    assert tray._midnight_timer.isActive()
+
+
+def test_minute_timer_exists(tray):
+    """A single shot aimed at the next wall-clock minute, not a 60 s interval:
+    the interval counted from launch and left a reminder up to a minute late
+    (the alignment itself is pinned in test_clock)."""
+    assert tray.minute_timer.isActive()
+    assert tray.minute_timer.isSingleShot()
+    assert tray.minute_timer.remainingTime() <= 60 * 1000 + 250
+
+
+# --- theme & startup settings -----------------------------------------------------------
+
+
+def test_theme_follows_system_when_no_preference_saved(tray, monkeypatch):
+    monkeypatch.setattr(controller_module.sys, "platform", "win32")
+    monkeypatch.setattr(tray.theme_backend, "theme",
+                        lambda: APP_CONFIG.SYSTEM_LIGHT_THEME, raising=True)
+    applied = []
+    monkeypatch.setattr(tray, "_apply_theme", lambda: applied.append(1))
+    tray.current_theme = APP_CONFIG.Theme.DARK
+    # Fresh boot: no Appearance/ThemeChoice saved yet.
+    assert not tray.settings.contains(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY)
+
+    tray._handle_system_theme_change()
+
+    assert tray.current_theme == APP_CONFIG.SYSTEM_LIGHT_THEME
+    assert applied == [1]
+
+
+def test_theme_follow_ignores_saved_user_choice(tray, monkeypatch):
+    monkeypatch.setattr(controller_module.sys, "platform", "win32")
+    monkeypatch.setattr(tray.theme_backend, "theme",
+                        lambda: APP_CONFIG.SYSTEM_LIGHT_THEME, raising=True)
+    applied = []
+    monkeypatch.setattr(tray, "_apply_theme", lambda: applied.append(1))
+    tray.current_theme = APP_CONFIG.Theme.DARK
+    tray.settings.setValue(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY, APP_CONFIG.Theme.DARK)
+
+    tray._handle_system_theme_change()
+
+    assert tray.current_theme == APP_CONFIG.Theme.DARK
+    assert applied == []
+
+
+def test_theme_follow_ignores_same_theme(tray, monkeypatch):
+    monkeypatch.setattr(controller_module.sys, "platform", "win32")
+    monkeypatch.setattr(tray.theme_backend, "theme",
+                        lambda: APP_CONFIG.Theme.DARK, raising=True)
+    applied = []
+    monkeypatch.setattr(tray, "_apply_theme", lambda: applied.append(1))
+    tray.current_theme = APP_CONFIG.Theme.DARK
+    tray.settings._data.pop(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY, None)
+
+    tray._handle_system_theme_change()
+
+    assert applied == []
+
+
+def test_setting_change_debounces_only_the_theme_broadcast(tray, monkeypatch):
+    started = []
+    monkeypatch.setattr(tray._theme_change_timer, "start",
+                        lambda ms: started.append(ms), raising=True)
+    tray._on_system_setting_change("Environment")
+    assert started == []
+    tray._on_system_setting_change("ImmersiveColorSet")
+    assert started == [TIME_CHANGE_COALESCE_MS]
+
+
+def test_explicit_system_choice_still_follows_windows(tray, monkeypatch):
+    """An explicit «هماهنگ با سیستم» value keeps following Windows - only a
+    pinned theme choice stops the broadcast from applying."""
+    monkeypatch.setattr(controller_module.sys, "platform", "win32")
+    monkeypatch.setattr(tray.theme_backend, "theme",
+                        lambda: APP_CONFIG.SYSTEM_LIGHT_THEME, raising=True)
+    applied = []
+    monkeypatch.setattr(tray, "_apply_theme", lambda: applied.append(1))
+    tray.current_theme = APP_CONFIG.Theme.DARK
+    tray.settings.setValue(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY, APP_CONFIG.Theme.SYSTEM)
+
+    tray._handle_system_theme_change()
+
+    assert tray.current_theme == APP_CONFIG.SYSTEM_LIGHT_THEME
+    assert applied == [1]
+
+
+def test_gallery_cancel_reverts_onto_the_flipped_windows_verdict(tray, monkeypatch):
+    """A session anchored on «هماهنگ با سیستم» reverts onto the WINDOWS verdict
+    itself, not the key it resolved to when the gallery opened: a Windows flip
+    while the gallery was up lands the app on the flip (the captured key stays
+    yesterday's answer forever)."""
+    from tests.fake_theme import FakeThemeBackend
+
+    tray.theme_backend = FakeThemeBackend(APP_CONFIG.SYSTEM_LIGHT_THEME)
+    tray.settings.setValue(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY,
+                           APP_CONFIG.Theme.SYSTEM)
+    tray._load_settings()
+    assert tray.current_theme == APP_CONFIG.SYSTEM_LIGHT_THEME
+    tray._open_theme_gallery()
+    window = tray.theme_gallery_window
+    assert window.isVisible()
+    # Windows flips dark while the user browses the gallery.
+    tray.theme_backend.value = APP_CONFIG.Theme.DARK
+    applied = []
+    monkeypatch.setattr(tray, "_apply_theme", lambda: applied.append(1))
+    window.close()  # closeEvent -> on_cancel(anchor) -> _gallery_restore_theme
+
+    assert tray.current_theme == APP_CONFIG.Theme.DARK, (
+        "a system anchor reverts onto the flip, not the captured light key")
+    assert applied == [1]
+
+
+def test_theme_change_repaints_the_glyph_even_when_the_choice_is_pinned(tray, monkeypatch):
+    """A light/dark broadcast repaints the tray icon before the follow gates:
+    the glyph's ground is the taskbar strip (the shell mode), which moves on
+    the same broadcast even when a pinned theme choice stops the app theme
+    from following it."""
+    from tests.fake_theme import FakeThemeBackend
+
+    monkeypatch.setattr(controller_module.sys, "platform", "win32")
+    backend = FakeThemeBackend(value=APP_CONFIG.Theme.DARK)
+    backend.taskbar_light = True
+    monkeypatch.setattr(tray, "theme_backend", backend)
+    tray.current_theme = APP_CONFIG.Theme.DARK
+    tray.settings.setValue(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY,
+                           APP_CONFIG.Theme.DARK)
+    applied = []
+    monkeypatch.setattr(tray, "_apply_theme", lambda: applied.append(1))
+    backend.reset()  # forget the boot's own reads; count only this handler's
+
+    tray._handle_system_theme_change()
+
+    assert backend.taskbar_reads == 1  # the repaint judged the flipped strip
+    assert applied == []
+
+
+def test_theme_change_repaints_the_glyph_when_the_verdict_is_unchanged(tray, monkeypatch):
+    """The follow gate only argues about the app verdict; a taskbar-mode
+    (shell-mode) switch that leaves it unchanged must still repaint the tray
+    glyph instead of being skipped by that early-out."""
+    monkeypatch.setattr(controller_module.sys, "platform", "win32")
+    monkeypatch.setattr(tray.theme_backend, "theme",
+                        lambda: APP_CONFIG.Theme.DARK, raising=True)
+    tray.current_theme = APP_CONFIG.Theme.DARK
+    tray.settings._data.pop(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY, None)
+    paints = []
+    monkeypatch.setattr(tray, "update_tray_icon",
+                        lambda *, force=True: paints.append(force), raising=True)
+    applied = []
+    monkeypatch.setattr(tray, "_apply_theme", lambda: applied.append(1))
+
+    tray._handle_system_theme_change()
+
+    assert paints == [True]
+    assert applied == []
+
+
+def test_saved_theme_preference_wins_over_cycle_detection(tray):
+    """A user pinned by the gallery keeps the pin on boot."""
+    tray.settings.setValue(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY, APP_CONFIG.Theme.DARK)
+    assert tray._theme_choice() == APP_CONFIG.Theme.DARK
+
+
+def test_unknown_saved_theme_value_falls_back_to_system(tray):
+    tray.settings.setValue(APP_CONFIG.CURRENT_THEME_CHOICE_SETTING_KEY, "sepia")
+    assert tray._theme_choice() == APP_CONFIG.Theme.SYSTEM
+
+
+def test_toggle_open_at_boot_persists_setting(tray, fake_startup_registry, monkeypatch):
+    """Enabling writes the Run entry and only then persists the preference."""
+    _patch_windows(monkeypatch)
+    tray.settings.setValue(APP_CONFIG.AUTO_START_SETTING_KEY, False)
+    tray.is_open_at_login = False
+    fake_startup_registry.reset()  # the boot's first-run write is not under test
+
+    tray._toggle_open_at_boot(True)
+
+    assert tray.is_open_at_login is True
+    assert tray.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, False, type=bool) is True
+    assert fake_startup_registry.writes == [controller_module._startup_executable_value()]
+    assert fake_startup_registry.entry_exists is True
+
+
+def test_toggle_open_at_boot_failure_keeps_setting(tray, fake_startup_registry, monkeypatch):
+    """WIN-2: a failed registry write must not flip the application setting."""
+    _patch_windows(monkeypatch)
+    # Explicit preconditions: booting the tray persists the first-run autostart
+    # default whenever the temp settings file starts empty, so neither the stored
+    # preference nor the Run entry is guaranteed to be empty by the time the test
+    # runs. This test is about what the TOGGLE writes, not what the boot left.
+    tray.settings.setValue(APP_CONFIG.AUTO_START_SETTING_KEY, False)
+    tray.is_open_at_login = False
+    fake_startup_registry.value = None
+    fake_startup_registry.reset()
+    fake_startup_registry.fail_writes = True
+
+    tray._toggle_open_at_boot(True)
+
+    assert tray.is_open_at_login is False
+    assert tray.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, False, type=bool) is False
+    assert fake_startup_registry.entry_exists is False
+
+
+def test_toggle_open_at_boot_delete_failure_keeps_setting_on(tray, fake_startup_registry, monkeypatch):
+    """A failed delete must leave the preference ON, so the checkbox never claims
+    a startup state that Windows does not actually have."""
+    _patch_windows(monkeypatch)
+    fake_startup_registry.value = controller_module._startup_executable_value()
+    fake_startup_registry.reset()
+    tray.settings.setValue(APP_CONFIG.AUTO_START_SETTING_KEY, True)
+    tray.is_open_at_login = True
+    fake_startup_registry.fail_deletes = True
+
+    tray._toggle_open_at_boot(False)
+
+    assert tray.is_open_at_login is True
+    assert tray.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, False, type=bool) is True
+    assert fake_startup_registry.entry_exists is True
+
+
+def test_startup_registry_skipped_off_windows(tray, fake_startup_registry, monkeypatch):
+    """The platform guard must short-circuit before any registry access.
+
+    sys.platform is forced rather than assumed, so this exercises the real guard
+    on every OS - including the Windows dev boxes where it used to fall through
+    to the live registry.
+    """
+    fake_startup_registry.reset()  # ignore the boot's own first-run write
+    monkeypatch.setattr(controller_module.sys, "platform", "linux")
+
+    assert tray._set_startup_registry(True) is False
+    assert tray._set_startup_registry(False) is False
+
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.deletes == 0
+    assert fake_startup_registry.reads == 0
+
+
+def test_validate_startup_setting_early_return_off_windows(tray, fake_startup_registry, monkeypatch):
+    """Off Windows the whole validation is skipped, with no registry access."""
+    fake_startup_registry.reset()
+    monkeypatch.setattr(controller_module.sys, "platform", "linux")
+
+    tray._validate_and_apply_startup_setting()  # must not raise
+
+    assert fake_startup_registry.reads == 0
+
+
+# --- autostart opt-out default (fresh install = ON) --------------------------------------
+
+def _boot_tray(user_data, settings_overrides=None, registry=None):
+    """Boot a tray with a fresh (or pre-seeded) settings store.
+
+    Always boots against an in-memory autostart registry: the boot runs the real
+    ``_validate_and_apply_startup_setting()`` path, which would otherwise write to
+    the developer's real HKCU Run key whenever the platform guard is faked.
+    """
+    from tests.fake_registry import FakeStartupRegistry
+    from utils.json_settings import JsonSettings
+
+    settings = JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)
+    for key, value in (settings_overrides or {}).items():
+        settings.setValue(key, value)
+    return SystemTrayIcon(
+        settings=settings,
+        startup_registry=registry if registry is not None else FakeStartupRegistry())
+
+
+def _patch_windows(monkeypatch):
+    """Fake the win32 platform guard so the Windows autostart path runs on any OS.
+
+    The registry behind it is the in-memory fake, so faking the platform can
+    never reach the developer's real hive.
+    """
+    monkeypatch.setattr(controller_module.sys, "platform", "win32")
+
+
+def _patch_portable_flavor(monkeypatch, on=True):
+    """Drive the flavor verdicts the autostart policy reads at call time.
+
+    The policy asks config for the Run value name and the first-run default
+    (and the migration keys off IS_PORTABLE_BUILD), so the portable shape
+    needs no module reload - flipping the attrs before the boot is enough.
+    """
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", on)
+    monkeypatch.setattr(APP_CONFIG, "AUTOSTART_RUN_VALUE_NAME",
+                        "ShamsiTray Portable" if on else APP_CONFIG.APP_NAME)
+    monkeypatch.setattr(APP_CONFIG, "AUTOSTART_FIRST_RUN_DEFAULT", not on)
+
+
+def _executable_value():
+    return controller_module._startup_executable_value()
+
+
+def test_fresh_install_defaults_autostart_on(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """Test A — brand-new install: no saved preference → Run entry written
+    first, preference persisted ON, checkbox state ON."""
+    _patch_windows(monkeypatch)
+
+    tray = _boot_tray(user_data, registry=fake_startup_registry)
+
+    assert tray._autostart_pref_exists is False
+    assert fake_startup_registry.writes == [_executable_value()]
+    assert fake_startup_registry.entry_exists is True
+    assert tray.is_open_at_login is True
+    assert tray.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, False, type=bool) is True
+
+
+def test_fresh_install_registry_failure_leaves_preference_unset(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """Test D — a failed registry write must not produce a false success:
+    the preference stays unset (next launch retries) and the in-memory state
+    is honestly OFF so the checkbox can never claim a startup Windows won't do."""
+    _patch_windows(monkeypatch)
+    fake_startup_registry.fail_writes = True
+
+    tray = _boot_tray(user_data, registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert not tray.settings.contains(APP_CONFIG.AUTO_START_SETTING_KEY)
+    assert fake_startup_registry.entry_exists is False
+
+
+def test_portable_first_run_defaults_autostart_off(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """Portable flavor, fresh data: the first-run default is OFF - nothing is
+    ever written to the Run key (a stick must not silently turn itself on on
+    every machine it meets) and the OFF verdict is persisted so later boots
+    take the explicit-OFF path instead of re-deriving the default."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+
+    tray = _boot_tray(user_data, registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert fake_startup_registry.writes == []
+    assert tray.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, True, type=bool) is False
+
+
+def test_portable_default_off_failed_delete_leaves_preference_unset(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """The failing-op symmetry of the portable default: a delete that cannot
+    complete keeps the preference unset (next launch retries the default)
+    instead of persisting an OP whose outcome the registry disowns."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    fake_startup_registry.fail_deletes = True
+
+    tray = _boot_tray(user_data, registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert not tray.settings.contains(APP_CONFIG.AUTO_START_SETTING_KEY)
+
+
+def test_portable_preference_off_heals_only_its_own_stale_entry(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """An explicit OFF on a portable copy heals a stale Run entry under the
+    portable value name and never re-enables - the portable copy's whole
+    relationship with the hive goes through its own name."""
+    _patch_windows(monkeypatch)
+    _patch_portable_flavor(monkeypatch)
+    fake_startup_registry.value = r'"C:\portable\ShamsiTray.exe"'  # stale entry
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: False},
+                      registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert fake_startup_registry.deletes == 1
+    assert fake_startup_registry.writes == []
+
+
+def test_existing_disabled_preference_stays_off(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """Test E — an explicit OFF must survive the opt-out default untouched."""
+    _patch_windows(monkeypatch)
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: False},
+                      registry=fake_startup_registry)
+
+    assert tray._autostart_pref_exists is True
+    assert tray.is_open_at_login is False
+    # No Run entry, so nothing to heal and nothing to write.
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.deletes == 0
+
+
+def test_existing_disabled_preference_heals_stale_run_entry(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """Test E (self-heal) — a leftover Run entry despite an OFF preference is
+    removed; the OFF preference is never re-enabled."""
+    _patch_windows(monkeypatch)
+    fake_startup_registry.value = _executable_value()  # stale entry
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: False},
+                      registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is False
+    assert fake_startup_registry.deletes == 1
+    assert fake_startup_registry.entry_exists is False
+    assert fake_startup_registry.writes == []  # only a delete - never a re-enable
+    assert tray.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, True, type=bool) is False
+
+
+def test_existing_enabled_preference_reapplies_missing_entry(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """Existing ON with the Run entry gone (e.g. wiped externally) is repaired."""
+    _patch_windows(monkeypatch)
+    fake_startup_registry.value = None  # entry missing
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: True},
+                      registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is True
+    assert fake_startup_registry.writes == [_executable_value()]
+
+
+def test_existing_enabled_preference_with_correct_entry_is_left_alone(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """Existing ON with the Run entry already correct: no registry writes."""
+    _patch_windows(monkeypatch)
+    fake_startup_registry.value = _executable_value()
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: True},
+                      registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is True
+    assert fake_startup_registry.writes == []
+    assert fake_startup_registry.deletes == 0
+
+
+def test_existing_enabled_preference_with_drifted_entry_is_repaired(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """Existing ON whose Run value points somewhere else is re-applied."""
+    _patch_windows(monkeypatch)
+    fake_startup_registry.value = '"C:\\Elsewhere\\Other.exe"'
+
+    tray = _boot_tray(user_data, {APP_CONFIG.AUTO_START_SETTING_KEY: True},
+                      registry=fake_startup_registry)
+
+    assert tray.is_open_at_login is True
+    assert fake_startup_registry.writes == [_executable_value()]
+    assert fake_startup_registry.read() == _executable_value()
+
+
+def test_toggle_then_restart_keeps_disabled_state(user_data, qtbot, monkeypatch, fake_startup_registry):
+    """Test B/C — disable via the toggle, then reboot: the preference must
+    persist and the boot path must keep it OFF (never re-default it)."""
+    _patch_windows(monkeypatch)
+    fake_startup_registry.value = _executable_value()
+
+    tray = _boot_tray(user_data, registry=fake_startup_registry)
+    assert tray.is_open_at_login is True  # first run defaulted it ON
+
+    tray._toggle_open_at_boot(False)
+    assert fake_startup_registry.entry_exists is False
+    assert tray.settings.value(APP_CONFIG.AUTO_START_SETTING_KEY, True, type=bool) is False
+
+    writes_before_reboot = list(fake_startup_registry.writes)
+    rebooted = _boot_tray(user_data, registry=fake_startup_registry)
+
+    assert rebooted.is_open_at_login is False
+    assert fake_startup_registry.writes == writes_before_reboot  # no re-default write
+
+
+# --- startup executable value ----------------------------------------------------------
+
+
+def test_startup_executable_value_is_absolute_and_quoted():
+    from pathlib import Path
+
+    value = controller_module._startup_executable_value()
+    assert value.startswith('"') and value.endswith('"')
+    assert Path(value[1:-1]).is_absolute()
+
+
+def test_startup_executable_value_frozen_uses_executable(monkeypatch):
+    monkeypatch.setattr(controller_module.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(controller_module.sys, "executable", r"C:\Program Files\ShamsiTray\ShamsiTray.exe")
+    assert controller_module._startup_executable_value() == '"C:\\Program Files\\ShamsiTray\\ShamsiTray.exe"'
+
+
+# --- windows lifecycle --------------------------------------------------------------------
+
+
+def test_open_date_converter_reuses_window(tray, qtbot):
+    tray._open_date_converter()
+    window = tray.converter_window
+    qtbot.addWidget(window)
+    assert window.isVisible()
+    tray._open_date_converter()
+    assert tray.converter_window is window  # activated, not recreated
+    window.close()
+
+
+def test_open_date_distance_reuses_window(tray, qtbot):
+    tray._open_date_distance()
+    window = tray.distance_window
+    qtbot.addWidget(window)
+    assert window.isVisible()
+    tray._open_date_distance()
+    assert tray.distance_window is window  # activated, not recreated
+    window.close()
+
+
+def test_open_date_converter_recreates_after_close(tray, qtbot):
+    tray._open_date_converter()
+    first = tray.converter_window
+    qtbot.addWidget(first)
+    first.close()
+    tray._open_date_converter()
+    qtbot.addWidget(tray.converter_window)
+    assert tray.converter_window is not first
+    tray.converter_window.close()
+
+
+def test_open_event_manager_reuses_window(tray, qtbot):
+    tray._open_event_manager()
+    window = tray.event_manager_window
+    qtbot.addWidget(window)
+    assert window.isVisible()
+    tray._open_event_manager()
+    assert tray.event_manager_window is window
+    window.close()
+
+
+def test_reopening_the_event_manager_builds_the_list_once(tray, qtbot, monkeypatch):
+    """Each open of the manager runs exactly one build, the construction-time
+    one: a second build on show of an unchanged store used to collapse the
+    scrollbar range for a frame - the rail flash on every reopen."""
+    calls = []
+    original = EventManagerWindow.refresh_list
+
+    def counting_refresh(self):
+        calls.append(1)
+        original(self)
+
+    monkeypatch.setattr(EventManagerWindow, "refresh_list", counting_refresh)
+
+    tray._open_event_manager()
+    first = tray.event_manager_window
+    qtbot.addWidget(first)
+    assert len(calls) == 1
+    first.close()
+
+    tray._open_event_manager()
+    second = tray.event_manager_window
+    qtbot.addWidget(second)
+    assert second is not first
+    assert len(calls) == 2  # the reopen built exactly once, not twice
+    second.close()
+
+
+def test_open_holiday_viewer_reuses_window(tray, qtbot):
+    tray._open_holiday_viewer()
+    window = tray.holiday_viewer_window
+    qtbot.addWidget(window)
+    assert window.isVisible()
+    tray._open_holiday_viewer()
+    assert tray.holiday_viewer_window is window
+    window.close()
+
+
+def test_open_restores_a_minimized_window(tray, qtbot):
+    """A minimized tool window still reports visible, so re-opening it must
+    restore it instead of leaving it in the taskbar."""
+    tray._open_event_manager()
+    window = tray.event_manager_window
+    qtbot.addWidget(window)
+    window.showMinimized()
+    tray._open_event_manager()
+    assert not (window.windowState() & Qt.WindowState.WindowMinimized)
+    assert window.isVisible()
+    window.close()
+
+
+def test_open_activates_a_background_window(tray, qtbot, monkeypatch):
+    """Opening a window that is already up re-raises and re-activates it
+    instead of doing nothing (the offscreen platform cannot observe real
+    focus, so the opener's calls are spied)."""
+    tray._open_holiday_viewer()
+    window = tray.holiday_viewer_window
+    qtbot.addWidget(window)
+    calls = []
+    monkeypatch.setattr(window, "raise_", lambda: calls.append("raise"))
+    monkeypatch.setattr(window, "activateWindow", lambda: calls.append("activate"))
+    tray._open_holiday_viewer()
+    assert calls == ["raise", "activate"]
+    window.close()
+
+def test_refresh_event_manager_when_visible(tray):
+    class FakeManager:
+        def __init__(self):
+            self.refreshed = 0
+            self._visible = True
+
+        def isVisible(self):
+            return self._visible
+
+        def refresh_list(self):
+            self.refreshed += 1
+
+    manager = FakeManager()
+    tray.event_manager_window = manager
+    tray._refresh_event_manager()
+    assert manager.refreshed == 1
+    manager._visible = False
+    tray._refresh_event_manager()
+    assert manager.refreshed == 1  # hidden manager is not refreshed
+    tray.event_manager_window = None
+
+
+def test_refresh_after_events_changed_refreshes_calendar_and_tray(tray):
+    set_calls, _ = _spy(tray.calendar_widget, "set_user_events")
+    icon_calls, _ = _spy(tray, "update_tray_icon")
+    tray._refresh_after_events_changed()
+    assert len(set_calls) == 1
+    assert len(icon_calls) == 1
+
+
+def test_a_committed_store_save_refreshes_every_surface_once(tray, qtbot):
+    """The service's on_store_changed hook owns the post-save refresh: one
+    committed save (the manager's own upsert route included) reaches the
+    calendar, tray and manager through this one composition - nobody drives a
+    second rebuild of the same state."""
+    from ui.windows.event_manager_window import EventManagerWindow
+    manager = EventManagerWindow(tray)
+    qtbot.addWidget(manager)
+    manager.show()
+    tray.event_manager_window = manager
+    refreshes, _ = _spy(manager, "refresh_list")
+    set_calls, _ = _spy(tray.calendar_widget, "set_user_events")
+    icon_calls, _ = _spy(tray, "update_tray_icon")
+
+    tray.event_service.upsert("1405-05-05",
+                              {"text": "شرایط سرویس", "recurrence": "yearly",
+                               "remove_after_finish": False})
+
+    assert len(refreshes) == 1  # built once: the hook's pass, not the manager's duplicate
+    assert len(set_calls) == 1
+    assert len(icon_calls) >= 1  # each hook pass forces the tray redraw
+    tray.event_manager_window = None
+
+
+def test_expiry_cleanup_inside_the_composition_keeps_one_pass(tray, monkeypatch):
+    """The ride-along cleanup's own commit is announced by the composition
+    already running: the surfaces see one pass on the settled store, not a
+    full refresh nested inside another."""
+    monkeypatch.setattr("core.event_service.save_user_events", lambda events: True)
+    tray.event_service.events["1400-01-01"] = {
+        "text": "expired", "recurrence": "none", "remove_after_finish": True}
+    set_calls, _ = _spy(tray.calendar_widget, "set_user_events")
+    icon_calls, _ = _spy(tray, "update_tray_icon")
+
+    tray.event_service.upsert("1405-06-06",
+                              {"text": "باقی می‌ماند", "recurrence": "monthly",
+                               "remove_after_finish": False})
+
+    assert len(set_calls) == 1  # the cleanup's commit re-announced nothing
+    assert "1400-01-01" not in tray.event_service.events  # cleaned, pass rendered once
+
+
+def test_close_menu_then_closes_and_defers(tray, qtbot, monkeypatch):
+    menu = tray.contextMenu()
+    closed = []
+    monkeypatch.setattr(menu, "close", lambda: closed.append(1))
+    marker = []
+    tray_menu_module.close_menu_then(tray, lambda: marker.append(1))
+    assert closed == [1]
+    assert marker == []          # deferred, never synchronous
+    qtbot.wait(100)              # let the 50ms deferral fire
+    assert marker == [1]
+
+
+def test_menu_deferral_dies_with_the_tray(tray, qtbot):
+    """A deferral must never open a dialog inside some later event loop: the
+    timer is the tray's child and the callback rides the tray, so once the
+    tray is disposed the parked callback stays parked - a static
+    QTimer.singleShot would have kept and fired it."""
+    marker = []
+    tray_menu_module.close_menu_then(tray, lambda: marker.append(1))
+    tray.deleteLater()
+    qtbot.wait(100)              # long past the 50ms deferral window
+    assert marker == []
+
+
+def _tray_menu_row_texts(menu):
+    """The row captions in display order, dividers skipped. A caption is
+    where its row keeps it: MenuActionWidget.label on opener rows,
+    IconCheckboxActionWidget.text_label on the checkbox rows."""
+    texts = []
+    for action in menu.actions():
+        if action.isSeparator():
+            continue
+        widget = action.defaultWidget()
+        if isinstance(widget, MenuActionWidget):
+            texts.append(widget.label.text())
+        else:
+            texts.append(widget.text_label.text())
+    return texts
+
+
+def test_tray_menu_rows_read_actions_before_settings(tray):
+    """The menu reads top-to-bottom as one opener run - converter, distance,
+    events, holidays, themes - then the settings block with the auto-check row
+    still right above the manual check it complements, then the manual's own
+    door beside exit. The order is deliberate and pinned verbatim so a later
+    edit cannot shuffle it."""
+    # The autostart row exists only where the app adds it (tray_menu.py gates
+    # the Run key on Windows), so the verbatim pin carries the same gate.
+    autostart_row = (["راه اندازی همراه با سیستم"]
+                     if sys.platform.startswith("win") else [])
+    assert _tray_menu_row_texts(tray.contextMenu()) == [
+        "تبدیل تاریخ",
+        "فاصله دو تاریخ",
+        "مدیریت رویدادها",
+        "مشاهده تعطیلات",
+        "تم‌ها",
+        *autostart_row,
+        "تقویم همیشه در بالا",
+        "صدای یادآوری",
+        "بررسی خودکار بروزرسانی",
+        "بررسی بروزرسانی",
+        "راهنما",
+        "خروج",
+    ]
+
+
+# --- always-on-top toggle -------------------------------------------------------------------
+
+def test_calendar_is_pinned_by_default(tray):
+    assert tray.always_on_top is True
+    assert tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+
+
+def test_toggle_always_on_top_applies_and_persists(tray):
+    tray._toggle_always_on_top(False)
+    assert tray.always_on_top is False
+    assert not tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+    assert tray.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, None, type=bool) is False
+
+    tray._toggle_always_on_top(True)
+    assert tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+    assert tray.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, None, type=bool) is True
+
+
+def test_saved_unpinned_preference_applies_on_boot(user_data, qtbot, fake_startup_registry):
+    from utils.json_settings import JsonSettings
+
+    settings = JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)
+    settings.setValue(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, False)
+    tray = SystemTrayIcon(settings=settings, startup_registry=fake_startup_registry)
+
+    assert tray.always_on_top is False
+    assert not tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+
+
+def _always_on_top_widget(tray):
+    menu = tray.contextMenu()
+    return next(w for w in menu.findChildren(IconCheckboxActionWidget)
+                if w.text_label.text() == "تقویم همیشه در بالا")
+
+
+def test_menu_row_shows_the_current_state(tray):
+    assert _always_on_top_widget(tray).isChecked() is True
+
+    tray._toggle_always_on_top(False)
+    tray._setup_context_menu()
+
+    assert _always_on_top_widget(tray).isChecked() is False
+
+
+def test_clicking_the_menu_row_unpins_the_calendar(tray):
+    widget = _always_on_top_widget(tray)
+    QTest.mouseClick(widget, Qt.MouseButton.LeftButton)
+
+    assert tray.always_on_top is False
+    assert tray.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, None, type=bool) is False
+    assert not tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+
+
+# --- auto-update-check toggle row --------------------------------------------------
+
+
+_AUTO_CHECK_ROW_TEXT = "بررسی خودکار بروزرسانی"
+
+
+def _auto_check_widget(tray):
+    menu = tray.contextMenu()
+    return next(w for w in menu.findChildren(IconCheckboxActionWidget)
+                if w.text_label.text() == _AUTO_CHECK_ROW_TEXT)
+
+
+def test_menu_has_the_auto_check_toggle_row(tray):
+    widgets = [w for w in tray.contextMenu().findChildren(IconCheckboxActionWidget)
+               if w.text_label.text() == _AUTO_CHECK_ROW_TEXT]
+    assert len(widgets) == 1
+    assert widgets[0].isChecked() is True  # default when never set
+
+
+def test_menu_auto_check_row_reflects_disabled_preference(tray):
+    tray.settings.setValue(APP_CONFIG.UPDATE_CHECK_ENABLED_SETTING_KEY, False)
+    tray._setup_context_menu()
+    assert _auto_check_widget(tray).isChecked() is False
+
+
+def test_clicking_the_menu_row_disables_auto_check(tray):
+    tray._setup_context_menu()
+    widget = _auto_check_widget(tray)
+    QTest.mouseClick(widget, Qt.MouseButton.LeftButton)
+    assert tray.settings.value(APP_CONFIG.UPDATE_CHECK_ENABLED_SETTING_KEY, True, type=bool) is False
+
+
+def test_auto_check_toggle_persists_check_enabled(tray):
+    assert tray._auto_check_enabled() is True  # default when never set
+    tray._toggle_auto_update_check(False)
+    assert tray.settings.value(APP_CONFIG.UPDATE_CHECK_ENABLED_SETTING_KEY, True, type=bool) is False
+    assert tray._auto_check_enabled() is False
+    tray._toggle_auto_update_check(True)
+    assert tray._auto_check_enabled() is True
+
+
+def test_auto_check_timer_is_recurring_and_hourly(tray):
+    """The daily gate is re-asked by an hourly timer, so a machine that sleeps
+    instead of rebooting still checks again after launch."""
+    timer = tray._auto_check_timer
+    assert timer.isActive()
+    assert not timer.isSingleShot()
+    assert timer.interval() == 60 * 60 * 1000
+
+
+# --- reminder-sound toggle -------------------------------------------------------------------
+
+def test_reminder_sound_defaults_on(tray):
+    """A reminder the user never saw is the failure the feature guards
+    against, so sound is the start state and muting is the deliberate act."""
+    assert tray._reminder_sound_enabled() is True
+
+
+def test_reminder_sound_toggle_persists(tray):
+    tray._toggle_reminder_sound(False)
+    assert tray._reminder_sound_enabled() is False
+    assert tray.settings.value(APP_CONFIG.REMINDERS_SOUND_ENABLED_SETTING_KEY,
+                               None, type=bool) is False
+    tray._toggle_reminder_sound(True)
+    assert tray._reminder_sound_enabled() is True
+
+
+def test_menu_has_the_reminder_sound_toggle_row(tray):
+    widgets = [w for w in tray.contextMenu().findChildren(IconCheckboxActionWidget)
+               if w.text_label.text() == "صدای یادآوری"]
+    assert len(widgets) == 1
+    assert widgets[0].isChecked() is True  # default when never set
+
+
+def test_menu_reminder_sound_row_reflects_disabled_preference(tray):
+    tray.settings.setValue(APP_CONFIG.REMINDERS_SOUND_ENABLED_SETTING_KEY, False)
+    tray._setup_context_menu()
+    widget = next(w for w in tray.contextMenu().findChildren(IconCheckboxActionWidget)
+                  if w.text_label.text() == "صدای یادآوری")
+    assert widget.isChecked() is False
+
+
+def test_clicking_the_menu_row_mutes_the_reminder_sound(tray):
+    tray._setup_context_menu()
+    widget = next(w for w in tray.contextMenu().findChildren(IconCheckboxActionWidget)
+                  if w.text_label.text() == "صدای یادآوری")
+    QTest.mouseClick(widget, Qt.MouseButton.LeftButton)
+    assert tray.settings.value(APP_CONFIG.REMINDERS_SOUND_ENABLED_SETTING_KEY,
+                               True, type=bool) is False
+
+
+# --- tray activation ------------------------------------------------------------------------
+
+
+def test_tray_click_shows_hidden_calendar(tray, monkeypatch):
+    tray.calendar_widget.hide()
+    shown = []
+    monkeypatch.setattr(tray, "show_calendar", lambda: shown.append(1))
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+    assert shown == [1]
+
+
+def test_tray_click_hides_visible_calendar(tray, monkeypatch):
+    tray.calendar_widget.show()
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+    assert not tray.calendar_widget.isVisible()
+
+
+def test_tray_click_brings_a_covered_popup_forward_instead_of_closing_it(
+        tray, monkeypatch):
+    """F1a: a popup behind another program is not an idle flyout. The click asks
+    for it back - closing it there is what threw away the editor's input."""
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    cal = tray.calendar_widget
+    cal.show()
+    monkeypatch.setattr(cal, "is_covered_by_another_program", lambda: True)
+    raised = []
+    monkeypatch.setattr(cal, "bring_to_front", lambda: raised.append(1))
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+
+    assert raised == [1]
+    assert cal.isVisible()
+
+
+def test_tray_click_still_closes_an_uncovered_popup(tray, monkeypatch):
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    cal = tray.calendar_widget
+    cal.show()
+    monkeypatch.setattr(cal, "is_covered_by_another_program", lambda: False)
+    raised = []
+    monkeypatch.setattr(cal, "bring_to_front", lambda: raised.append(1))
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+
+    assert raised == []
+    assert not cal.isVisible()
+
+
+def test_a_calendar_opened_from_the_hidden_icons_flyout_still_closes(
+        tray, monkeypatch):
+    """The reported bug: with the tray icon in the overflow, reaching for it
+    meant opening the hidden-icons flyout first, and that press dismissed the
+    unpinned popup while the cursor sat on the flyout's chevron. The icon's own
+    click then read as "open", so the calendar could never be closed."""
+    import ui.windows.base_window as base_window_module
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    cal = tray.calendar_widget
+    cal.set_always_on_top(False)   # hidden: only the band is recorded
+    cal.show()
+    # The cursor is on the flyout's chevron, nowhere near the hidden icon...
+    monkeypatch.setattr(tray, "geometry",
+                        lambda: QRect(QCursor.pos() + QPoint(400, 400), QSize(8, 8)))
+    # ...and the flyout is what the press handed the foreground to.
+    monkeypatch.setattr(base_window_module, "win32_foreground_is_tray_flyout",
+                        lambda: True)
+    shown = []
+    monkeypatch.setattr(tray, "show_calendar", lambda: shown.append(1))
+
+    class _NoActiveWindow:
+        @staticmethod
+        def activeWindow():
+            return None
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(base_window_module, "QApplication", _NoActiveWindow)
+        scoped.setattr(cal, "isActiveWindow", lambda: False)
+        cal.changeEvent(QEvent(QEvent.Type.ActivationChange))
+
+    assert not cal.isVisible()
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+
+    assert shown == []   # the icon's click completes the toggle, no reopen
+
+
+def test_the_hidden_icons_flyout_above_the_popup_is_not_a_cover(tray, monkeypatch):
+    """A pinned popup never loses activation, so the flyout simply sits above it.
+    That is not another program covering the calendar: the tray click closes it
+    instead of raising the popup over the flyout the user is standing in."""
+    import utils.ui_helpers as ui_helpers_module
+    from PySide6.QtWidgets import QSystemTrayIcon
+    from utils.ui_helpers import CoverVerdict
+
+    cal = tray.calendar_widget
+    cal.show()
+    monkeypatch.setattr(
+        ui_helpers_module, "win32_cover_verdict",
+        lambda hwnd: CoverVerdict(
+            foreign_cover=True,
+            shell_popups=("TopLevelWindowForOverflowXamlIsland",)))
+    raised = []
+    monkeypatch.setattr(cal, "bring_to_front", lambda: raised.append(1))
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+
+    assert raised == []
+    assert not cal.isVisible()
+
+
+def test_tray_click_completes_a_just_dismissed_popup(tray, monkeypatch):
+    """Unpinned: the press half of a tray click already dismissed the popup, so
+    the release must finish the toggle instead of reopening it."""
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    cal = tray.calendar_widget
+    shown = []
+    monkeypatch.setattr(tray, "show_calendar", lambda: shown.append(1))
+    monkeypatch.setattr(tray, "geometry",
+                        lambda: QRect(QCursor.pos() - QPoint(4, 4), QSize(8, 8)))
+
+    # The probe reads the tray geometry: this dismissal happened over the icon.
+    cal._record_outside_dismissal()
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+    assert shown == []
+
+    # One-shot marker: the following click opens the calendar again.
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+    assert shown == [1]
+
+
+def test_dismissal_far_from_the_tray_icon_still_opens(tray, monkeypatch):
+    """The overlap with the icon is judged when the dismissal is recorded: a
+    popup dismissed elsewhere must still let the next tray click open it, even
+    though the cursor is over the icon by the time that click arrives."""
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    shown = []
+    monkeypatch.setattr(tray, "show_calendar", lambda: shown.append(1))
+    monkeypatch.setattr(tray, "geometry",
+                        lambda: QRect(QCursor.pos() + QPoint(400, 400), QSize(8, 8)))
+
+    # Away from the icon when the dismissal is recorded...
+    tray.calendar_widget._record_outside_dismissal()
+    # ... and over it by the time the icon delivers its click. The verdict has
+    # to come from the dismissal, or this click would be swallowed.
+    monkeypatch.setattr(tray, "geometry",
+                        lambda: QRect(QCursor.pos() - QPoint(4, 4), QSize(8, 8)))
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+    assert shown == [1]
+
+
+def test_other_activation_reasons_ignored(tray, monkeypatch):
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    shown = []
+    monkeypatch.setattr(tray, "show_calendar", lambda: shown.append(1))
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Context)
+    assert shown == []
+
+
+# --- import / export flows -----------------------------------------------------------------
+
+
+# --- prewarm / tray date tracking --------------------------------------------------------
+
+
+def test_prewarm_skips_when_calendar_is_visible(tray, qtbot):
+    """UI-1: prewarming prepares a HIDDEN window; a calendar the user opened
+    within the first second must not be yanked off-screen by the timer."""
+    tray.show_calendar()
+    assert tray.calendar_widget.isVisible()
+    position_before = tray.calendar_widget.pos()
+
+    tray._prewarm_calendar()
+
+    assert tray.calendar_widget.isVisible(), "the open calendar must stay open"
+    assert tray.calendar_widget.pos() == position_before
+
+
+def test_prewarm_runs_when_calendar_is_hidden(tray, qtbot):
+    assert not tray.calendar_widget.isVisible()
+    tray._prewarm_calendar()
+    assert not tray.calendar_widget.isVisible()  # parked off-screen again
+
+
+def test_update_tray_icon_tracks_last_tray_date_and_cleans_expiry(tray):
+    """TRAY-4/EVT-9: the tray keeps its own date and a real date change runs
+    the expired-event cleanup, so a sleep across midnight self-heals."""
+    clean_calls, _ = _spy(tray, "_clean_expired_events")
+    tray.update_tray_icon(force=True)
+    first_date = tray._last_tray_date
+    assert first_date is not None
+
+    # Simulate a day change without force (the minute-tick path).
+    tray._last_tray_date = jdatetime.date(first_date.year - 1, 1, 1)
+    tray.update_tray_icon(force=False)
+    assert len(clean_calls) == 1
+
+    # Same date again: no repeat cleanup, no repaint work.
+    tray.update_tray_icon(force=False)
+    assert len(clean_calls) == 1
+
+
+def test_fit_tooltip_caps_at_windows_limit(tray):
+    """TRAY-3: the tooltip never exceeds Windows' ~128-char cap."""
+    lines = ["شنبه", "1404/05/05", "۵ مرداد ۱۴۰۴"]
+    event_text = "رویداد طولانی " * 20
+    fitted = tray._fit_tooltip(lines + ["رویداد:"] + event_text.split("\n"))
+    assert len(fitted) <= 127
+    assert fitted.startswith("شنبه")  # priority lines survive
+
+
+def test_fit_tooltip_trims_lowest_priority_first(tray):
+    lines = ["شنبه", "1404/05/05", "۵ مرداد ۱۴۰۴", "تعطیلی:", "جشن بزرگ"]
+    event_text = "y" * 200
+    fitted = tray._fit_tooltip(lines + ["رویداد:"] + [event_text])
+    assert "جشن بزرگ" in fitted  # holiday reasons outrank the event text
+    assert event_text not in fitted  # the oversized event text was trimmed
+
+
+def test_fit_tooltip_hard_cuts_when_identity_lines_alone_overflow():
+    """The fallback branch only trimmed the LAST line; if the first three
+    (identity) lines alone exceed the cap the loop could never end."""
+    fat_identity = ["ش" * 200, "ش" * 200, "ش" * 200]
+    fitted = SystemTrayIcon._fit_tooltip(list(fat_identity))
+    assert len(fitted) <= 127
+
+
+# --- persistence-failure handling (EVT-7) -------------------------------------------------
+
+
+def test_add_user_event_rolls_back_on_save_failure(tray, monkeypatch):
+    # The EventService owns the save (EVT-6), so patch it there.
+    monkeypatch.setattr(event_service_module, "save_user_events", lambda events: False)
+    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: None))
+
+    date = jdatetime.date(1405, 3, 3)
+    tray.user_events = {"1405-03-01": {"text": "keep me", "recurrence": "none",
+                                       "remove_after_finish": False}}
+    snapshot = dict(tray.user_events)
+
+    tray.add_user_event(date, "will fail to persist")
+
+    assert tray.user_events == snapshot, "in-memory state must roll back"
+
+
+def test_remove_user_event_rolls_back_on_save_failure(tray, monkeypatch):
+    monkeypatch.setattr(event_service_module, "save_user_events", lambda events: False)
+    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: None))
+
+    key = "1405-03-01"
+    tray.user_events = {key: {"text": "keep me", "recurrence": "none",
+                              "remove_after_finish": False}}
+    snapshot = dict(tray.user_events)
+
+    tray.remove_user_event(jdatetime.date(1405, 3, 1))
+
+    assert tray.user_events == snapshot
+
+
+def test_background_cleanup_save_failure_stays_quiet(tray, monkeypatch):
+    """EVT-7 revisited: expired-event cleanup runs from timers (startup,
+    midnight, time-change, minute tick). A failed save there must roll the
+    in-memory state back and LOG, never fire a modal - a modal per minute
+    while the disk is down was dialog spam, not UX."""
+    monkeypatch.setattr(event_service_module, "save_user_events", lambda events: False)
+    notified = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: notified.append(a)))
+
+    expired_key = "1400-01-01"
+    tray.user_events = {expired_key: {"text": "old one-shot", "recurrence": "none",
+                                      "remove_after_finish": True}}
+    snapshot = dict(tray.user_events)
+
+    tray._clean_expired_events()
+
+    assert notified == [], "background cleanup must not raise a modal dialog"
+    assert tray.user_events == snapshot  # rolled back, still consistent
+
+
+def test_interactive_save_failure_notifies(tray, monkeypatch):
+    """Interactive mutations keep the themed failure dialog: the save result
+    and the UI notification are separated, not removed."""
+    monkeypatch.setattr(event_service_module, "save_user_events", lambda events: False)
+    notified = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: notified.append(a)))
+
+    tray.add_user_event(jdatetime.date(1405, 3, 3), "interactive add")
+
+    assert len(notified) == 1
+    title = notified[0][1]
+    assert title == "ذخیره رویدادها"
+
+
+# --- UPD-6 / UPD-9 controller wiring ------------------------------------------------------
+
+
+def test_noop_press_does_not_start_a_second_round(tray, monkeypatch):
+    """The press lands on a busy checker: no second round starts (the _pending
+    guard), but the press is still honoured by marking/queueing - see
+    test_press_during_a_full_round_marks_that_round_manual."""
+    monkeypatch.setattr(tray.update_checker, "check", lambda: False)
+    tray._manual_update_check = False
+    started, _ = _spy(tray.update_checker, "check")
+    tray._check_for_updates(manual=True)
+    assert started == [((), {})]  # check() was called once, and refused
+
+
+def test_download_update_reuses_verified_existing_installer(tray, monkeypatch, tmp_path):
+    """UPD-9: an existing, digest-verified installer skips the download."""
+    import hashlib
+
+    # _download_update prefers ~/Downloads when it exists; pin home to the
+    # tmp tree so the destination is deterministic.
+    monkeypatch.setattr(controller_module.Path, "home", staticmethod(lambda: tmp_path))
+    (tmp_path / "Downloads").mkdir()
+    destination = tmp_path / "Downloads" / "ShamsiTraySetup-1.4.1.exe"
+    payload = b"installer-bytes"
+    destination.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+
+    download_calls = []
+    monkeypatch.setattr(tray.update_checker, "download_update",
+                        lambda url, dest, sha, ver:
+                        download_calls.append((url, dest, sha, ver)))
+    reuse_offers = []
+    monkeypatch.setattr(tray, "_on_update_downloaded",
+                        lambda path, ver: reuse_offers.append(path))
+
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", digest)
+
+    assert download_calls == []            # no re-download
+    assert reuse_offers == [str(destination)]
+
+
+def test_download_update_redownloads_on_digest_mismatch(tray, monkeypatch, tmp_path):
+    import hashlib
+
+    monkeypatch.setattr(controller_module.Path, "home", staticmethod(lambda: tmp_path))
+    (tmp_path / "Downloads").mkdir()
+    destination = tmp_path / "Downloads" / "ShamsiTraySetup-1.4.1.exe"
+    destination.write_bytes(b"stale bytes")
+
+    download_calls = []
+    monkeypatch.setattr(tray.update_checker, "download_update",
+                        lambda *a, **k: download_calls.append(a))
+
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe",
+                          hashlib.sha256(b"fresh").hexdigest())
+
+    assert len(download_calls) == 1        # stale file: re-download
+
+
+# --- event add/remove guards -----------------------------------------------------------
+
+
+def test_add_user_event_rejects_empty_text(tray):
+    today = jdatetime.date.today()
+    before = dict(tray.user_events)
+    tray.add_user_event(today, "   ", "none", False)
+    assert tray.user_events == before
+
+
+def test_add_user_event_rejects_none_date(tray):
+    tray.add_user_event(None, "text", "none", False)  # must not raise
+
+
+def test_remove_user_event_with_no_match_is_safe(tray):
+    tray.remove_user_event(jdatetime.date(1500, 1, 1))  # no matching events
+
+
+# --- keyed edits through the calendar's own signals ------------------------------------
+
+
+def _two_events_today(tray):
+    """Today's date carrying a one-time and a monthly event, added the way the app does."""
+    today = jdatetime.date.today()
+    tray.add_user_event(today, "Doctor", "none", True)
+    tray.add_user_event(today, "Pay bills", "monthly", False)
+    return today, f"{today.year:04d}-{today.month:02d}-{today.day:02d}", f"0000-00-{today.day:02d}"
+
+
+def test_editing_one_of_two_events_leaves_the_other_alone(tray):
+    """End to end through the calendar: the per-event menu edits ONE of the day's
+    events, so the other one must be untouched."""
+    today, one_time_key, monthly_key = _two_events_today(tray)
+
+    tray.calendar_widget.event_updated_by_key.emit(monthly_key, today, "Pay bills later",
+                                                   "monthly", False, "", None)
+
+    assert tray.user_events[monthly_key]["text"] == "Pay bills later"
+    assert tray.user_events[one_time_key]["text"] == "Doctor"
+
+
+def test_editing_the_one_time_event_leaves_the_monthly_one_alone(tray):
+    """The same edit in the other direction. A one-time event keeps its own key on
+    a recurrence-free edit, so it must not disturb the monthly event sharing the
+    date - the two are separate entries, not one date-level slot."""
+    today, one_time_key, monthly_key = _two_events_today(tray)
+    monthly_before = dict(tray.user_events[monthly_key])
+
+    tray.calendar_widget.event_updated_by_key.emit(one_time_key, today, "Doctor checkup",
+                                                   "none", False, "", None)
+
+    assert tray.user_events[one_time_key]["text"] == "Doctor checkup"
+    assert tray.user_events[one_time_key]["recurrence"] == "none"
+    assert tray.user_events[monthly_key] == monthly_before
+    assert set(tray.user_events) == {one_time_key, monthly_key}
+
+
+def test_an_unconfirmed_merge_leaves_both_events_alone(tray):
+    """The user said no, so the calendar emits no merge target at all. The edit
+    would land on the monthly event's key, and must be refused rather than
+    silently overwriting it."""
+    today, one_time_key, monthly_key = _two_events_today(tray)
+    before = {key: dict(entry) for key, entry in tray.user_events.items()}
+
+    tray.calendar_widget.event_updated_by_key.emit(one_time_key, today, "Doctor",
+                                                   "monthly", False, "", None)
+
+    assert tray.user_events == before
+    assert set(tray.user_events) == {one_time_key, monthly_key}
+
+
+def test_deleting_one_of_two_events_leaves_the_other_alone(tray):
+    _today, one_time_key, monthly_key = _two_events_today(tray)
+
+    tray.calendar_widget.event_removed_by_key.emit(monthly_key)
+
+    assert monthly_key not in tray.user_events
+    assert one_time_key in tray.user_events
+
+
+def test_a_confirmed_merge_lands_as_one_entry(tray):
+    """The calendar's merge ask resolves to a single entry carrying both texts."""
+    today, one_time_key, monthly_key = _two_events_today(tray)
+
+    tray.calendar_widget.event_updated_by_key.emit(one_time_key, today, "Doctor",
+                                                   "monthly", False, monthly_key, None)
+
+    assert set(tray.user_events) == {monthly_key}
+    assert tray.user_events[monthly_key]["text"] == "Pay bills\nDoctor"
+    assert tray.user_events[monthly_key]["recurrence"] == "monthly"
+
+
+def test_a_merge_of_identical_text_never_repeats_the_line(tray):
+    """Both events already carry the same text: the merge must land on that one
+    line, not on the line twice."""
+    today, one_time_key, monthly_key = _two_events_today(tray)
+    tray.user_events[one_time_key]["text"] = "Pay bills"
+
+    tray.calendar_widget.event_updated_by_key.emit(one_time_key, today, "Pay bills",
+                                                   "monthly", False, monthly_key, None)
+
+    assert set(tray.user_events) == {monthly_key}
+    assert tray.user_events[monthly_key]["text"] == "Pay bills"
+    assert "Pay bills\nPay bills" not in tray.user_events[monthly_key]["text"]
+
+
+def test_a_merge_onto_a_yearly_event_keeps_the_yearly_one(tray):
+    """The other reachable merge: a monthly event moved onto a yearly one on the
+    same date. The event already sitting on the date survives as the entry, with
+    its own recurrence, and the two texts combine."""
+    today, one_time_key, monthly_key = _two_events_today(tray)
+    tray.add_user_event(today, "Dentist", "yearly", False)
+    yearly_key = f"0000-{today.month:02d}-{today.day:02d}"
+
+    tray.calendar_widget.event_updated_by_key.emit(monthly_key, today, "Pay bills + pharmacy",
+                                                   "yearly", False, yearly_key, None)
+
+    assert set(tray.user_events) == {one_time_key, yearly_key}
+    assert tray.user_events[yearly_key]["text"] == "Dentist\nPay bills + pharmacy"
+    assert tray.user_events[yearly_key]["recurrence"] == "yearly"
+
+
+def test_update_user_event_by_key_is_safe_for_an_unknown_key(tray):
+    """An expired or already-removed key must not raise, and must not refresh."""
+    tray.user_events = {}
+    tray.update_user_event_by_key("1405-01-01", jdatetime.date(1405, 1, 1), "ghost")
+    assert tray.user_events == {}
+
+
+def test_user_events_setter_survives_assigning_the_store_itself(tray):
+    """The setter's contract invites ``tray.user_events = tray.user_events`` -
+    the getter hands back the live store - so clearing before updating from that
+    same dict would wipe it, and the next save would persist the wipe."""
+    tray.user_events = {"1405-01-01": {"text": "keep me", "recurrence": "none",
+                                       "remove_after_finish": False}}
+    live_store = tray.user_events
+
+    tray.user_events = tray.user_events
+
+    assert tray.user_events is live_store
+    assert tray.user_events == {"1405-01-01": {"text": "keep me", "recurrence": "none",
+                                               "remove_after_finish": False}}
+
+
+def test_update_user_event_by_key_rolls_back_on_save_failure(tray, monkeypatch):
+    monkeypatch.setattr(event_service_module, "save_user_events", lambda events: False)
+    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: None))
+    today, _one_time_key, monthly_key = _two_events_today(tray)
+    snapshot = dict(tray.user_events)
+
+    tray.calendar_widget.event_updated_by_key.emit(monthly_key, today, "will fail",
+                                                   "monthly", False, "", None)
+
+    assert tray.user_events == snapshot
+
+
+# --- reminder editor prefill (the settings-backed reader/writer pair) -----------------
+
+def test_reminder_prefill_reads_only_a_complete_valid_pair(tray):
+    """Half a pair answers None, and a junk pair answers None - never a half
+    reminder for the editor to pre-check."""
+    assert tray.reminder_prefill() is None
+    tray.settings.setValue(APP_CONFIG.REMINDERS_LAST_TIME_SETTING_KEY, "09:00")
+    assert tray.reminder_prefill() is None          # the lead is missing
+    tray.settings.setValue(APP_CONFIG.REMINDERS_LAST_LEAD_SETTING_KEY, 1)
+    assert tray.reminder_prefill() == {"days_before": 1, "time": "09:00"}
+    tray.settings.setValue(APP_CONFIG.REMINDERS_LAST_TIME_SETTING_KEY, "9:70")
+    assert tray.reminder_prefill() is None          # the clock is unusable
+
+
+def test_note_reminder_prefill_ignores_a_junk_shape(tray):
+    tray.note_reminder_prefill({"days_before": "1", "time": "09:00"})
+    assert tray.reminder_prefill() is None
+    tray.note_reminder_prefill({"days_before": 1, "time": 900})
+    assert tray.reminder_prefill() is None
+
+
+def test_note_reminder_prefill_roundtrips_through_the_settings(tray):
+    tray.note_reminder_prefill({"days_before": 3, "time": "07:15"})
+    assert tray.settings.value(APP_CONFIG.REMINDERS_LAST_TIME_SETTING_KEY) == "07:15"
+    assert tray.settings.value(APP_CONFIG.REMINDERS_LAST_LEAD_SETTING_KEY) == 3
+
+
+def test_note_reminder_prefill_carries_the_daily_flag(tray):
+    """A chain habit survives into the next add's prefill: the flag rides
+    beside the pair, and a plain save after a chain one clears it."""
+    tray.note_reminder_prefill({"days_before": 14, "time": "09:00",
+                                REMINDER_DAILY_FIELD: True})
+    assert tray.reminder_prefill() == {"days_before": 14, "time": "09:00",
+                                       REMINDER_DAILY_FIELD: True}
+    tray.note_reminder_prefill({"days_before": 2, "time": "08:00"})
+    assert tray.reminder_prefill() == {"days_before": 2, "time": "08:00"}
+
+
+def test_reminder_prefill_tolerates_the_old_format_and_a_junk_flag(tray):
+    """Settings written before the daily key existed (or by hand with junk in
+    it) read as a plain pair - the prefill degrades, it never dies."""
+    tray.settings.setValue(APP_CONFIG.REMINDERS_LAST_TIME_SETTING_KEY, "09:00")
+    tray.settings.setValue(APP_CONFIG.REMINDERS_LAST_LEAD_SETTING_KEY, 14)
+    assert tray.reminder_prefill() == {"days_before": 14, "time": "09:00"}
+    tray.settings.setValue(APP_CONFIG.REMINDERS_LAST_DAILY_SETTING_KEY, "yes")
+    assert tray.reminder_prefill() == {"days_before": 14, "time": "09:00"}
+
+
+def test_a_saved_reminder_rides_into_the_store_and_the_prefill(tray):
+    today = jdatetime.date.today()
+    key = f"{today.year:04d}-{today.month:02d}-{today.day:02d}"
+    tray.add_user_event(today, "با یادآوری", "none", False,
+                        reminder={"days_before": 1, "time": "09:00"})
+    assert tray.user_events[key][REMINDER_FIELD] == {"days_before": 1, "time": "09:00"}
+    assert tray.reminder_prefill() == {"days_before": 1, "time": "09:00"}
+
+
+def test_a_keyed_edit_with_a_reminder_notes_the_prefill(tray):
+    today = jdatetime.date.today()
+    key = f"{today.year:04d}-{today.month:02d}-{today.day:02d}"
+    tray.add_user_event(today, "Doctor", "none", False)
+    tray.update_user_event_by_key(key, today, "Doctor", "none", False,
+                                  reminder={"days_before": 0, "time": "08:30"})
+    assert tray.reminder_prefill() == {"days_before": 0, "time": "08:30"}
+
+
+def test_a_reminderless_save_leaves_the_last_prefill_alone(tray):
+    """The prefill remembers the last reminder USED, not the last save: adding
+    a plain event must not wipe what the previous reminder seeded."""
+    today = jdatetime.date.today()
+    tray.add_user_event(today, "با یادآوری", "none", False,
+                        reminder={"days_before": 1, "time": "09:00"})
+    tray.add_user_event(today - datetime.timedelta(days=1), "ساده", "none", False)
+    assert tray.reminder_prefill() == {"days_before": 1, "time": "09:00"}
+
+
+def test_a_merge_lands_with_the_edited_reminder_and_notes_it(tray):
+    """The merge folds the edited entry into the target: the EDITED event's
+    reminder wins, like remove_after_finish, and the prefill follows it."""
+    today, one_time_key, monthly_key = _two_events_today(tray)
+    tray.calendar_widget.event_updated_by_key.emit(one_time_key, today, "Doctor",
+                                                   "monthly", False, monthly_key,
+                                                   {"days_before": 2, "time": "07:45"})
+    assert tray.user_events[monthly_key][REMINDER_FIELD] == \
+        {"days_before": 2, "time": "07:45"}
+    assert tray.reminder_prefill() == {"days_before": 2, "time": "07:45"}
+
+
+def test_a_merge_without_a_reminder_drops_the_target_one(tray):
+    """The merged entry is rebuilt from the edit: a target that carried a
+    reminder of its own loses it when the edit has none."""
+    today, one_time_key, monthly_key = _two_events_today(tray)
+    tray.user_events[monthly_key][REMINDER_FIELD] = {"days_before": 1, "time": "09:00"}
+    tray.calendar_widget.event_updated_by_key.emit(one_time_key, today, "Doctor",
+                                                   "monthly", False, monthly_key, None)
+    assert REMINDER_FIELD not in tray.user_events[monthly_key]
+
+
+# --- import collision confirmation (EVT-5 / #1) -----------------------------------------
+
+
+def _entry(text, recurrence="none", remove_after_finish=False):
+    return {"text": text, "recurrence": recurrence, "remove_after_finish": remove_after_finish}
+
+
+# --- download dialog duplicate guard (#3) ------------------------------------------------
+
+
+def test_download_update_ignored_while_download_in_progress(tray, monkeypatch):
+    """(#3) A second download request must not even CREATE a progress dialog:
+    the live one owns the progress, and a second card would freeze forever."""
+    monkeypatch.setattr(tray.update_checker, "is_downloading", lambda: True)
+
+    class MustNotBuild:
+        def __init__(self, *a, **k):
+            raise AssertionError("dialog must not be created while a download runs")
+
+    monkeypatch.setattr(controller_module, "DownloadUpdateDialog", MustNotBuild)
+    calls = []
+    monkeypatch.setattr(tray.update_checker, "download_update",
+                        lambda *a, **k: calls.append(a))
+
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", "a" * 64)
+
+    assert calls == []
+
+
+def test_download_update_rejected_request_closes_dialog(tray, monkeypatch):
+    """Defense in depth: if the request is ever rejected after the dialog was
+    built, the freshly opened dialog is dismissed instead of orphaned."""
+    canceled_slots = []
+
+    class FakeDialog:
+        def __init__(self, version, parent=None, screen=None):
+            self.screen = screen
+            self.shown = False
+            self.dismissed = False
+            self.size = (340, 120)  # what adjustSize() would measure on the card
+            self.pos = None
+            self.canceled = type("Signal", (), {
+                "connect": staticmethod(lambda slot: canceled_slots.append(slot))})()
+
+        def adjustSize(self):
+            pass
+
+        def width(self):
+            return self.size[0]
+
+        def height(self):
+            return self.size[1]
+
+        def move(self, x, y):
+            # The tray-owned card centers itself with no parent: the recorded
+            # move must sit on the work area of the screen the tray hands over.
+            self.pos = (x, y)
+
+        def show(self):
+            self.shown = True
+
+        def dismiss(self):
+            self.dismissed = True
+
+    dialog = FakeDialog("1.4.1")
+    fake_geo = QRect(2000, 0, 1920, 1040)
+    fake_screen = _FakeScreen(fake_geo)
+
+    def _build_dialog(version, parent=None, screen=None):
+        dialog.screen = screen
+        return dialog
+
+    monkeypatch.setattr(controller_module, "DownloadUpdateDialog", _build_dialog)
+    monkeypatch.setattr(tray, "_tray_screen", lambda: fake_screen)
+    monkeypatch.setattr(tray.update_checker, "is_downloading", lambda: False)
+    monkeypatch.setattr(tray.update_checker, "download_update", lambda *a, **k: False)
+
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", "a" * 64)
+
+    # The recorded move is the real centering: on the work area of the screen
+    # the tray hands over.
+    assert dialog.pos == (fake_geo.center().x() - 340 // 2,
+                          fake_geo.center().y() - 120 // 2)
+    assert dialog.shown and dialog.dismissed
+    assert dialog.screen == tray._tray_screen()
+    assert tray._download_dialog is None

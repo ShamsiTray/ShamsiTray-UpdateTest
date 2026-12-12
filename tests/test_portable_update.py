@@ -1,0 +1,244 @@
+"""
+Tests for the app-side portable staging (src/core/portable_update.py).
+
+The module is Qt-free, so no QApplication is involved. Each test executes
+against a crafted fake portable tree in tmp_path with a real release zip;
+the only injected seam is ``_launch`` (the one Popen the app side makes),
+plus the shared record writer where a failure must be simulated. Every
+refusal test pins the SAME invariant: the app stays able to run again with
+nothing half-written - no temp copy, no record.
+"""
+import json
+import os
+import stat
+import zipfile
+from pathlib import Path
+
+import pytest
+
+import portable_common as pc
+from core import portable_update
+import updater_main as um
+
+OLD_EXE = b"old-exe-bytes"
+UPDATER_BYTES = b"MZ-fake-updater-image"
+
+
+@pytest.fixture
+def tree(tmp_path, monkeypatch):
+    """A fake portable tree, a real release zip, and a private tempdir.
+
+    The zip mirrors the packager's layout (entries + self-listing manifest)
+    so the app-staged situation also passes the updater's own zip checks.
+    ``tempfile.gettempdir`` is pointed at the tree's private folder so a
+    staged copy can never collide with another test's (or crash across a
+    retargeted %TEMP%).
+    """
+    app_dir = tmp_path / "ShamsiTray"
+    (app_dir / pc.PORTABLE_DATA_DIR_NAME).mkdir(parents=True)
+    (app_dir / pc.PORTABLE_DATA_DIR_NAME / "settings.json").write_text(
+        '{"theme": "dark"}', encoding="utf-8")
+    (app_dir / pc.PORTABLE_MARKER_FILE).write_bytes(b"")
+    (app_dir / pc.APP_EXE_NAME).write_bytes(OLD_EXE)
+    (app_dir / pc.UPDATER_EXE_NAME).write_bytes(UPDATER_BYTES)
+
+    zip_path = tmp_path / "ShamsiTrayPortable-2.0.0.1.zip"
+    payloads = {
+        pc.APP_EXE_NAME: b"new-exe-bytes",
+        "PySide6/QtCore.pyd": b"qt-new",
+        pc.PORTABLE_MARKER_FILE: b"",
+    }
+    # The shipped manifest self-lists, exactly as bundle_manifest_text writes it.
+    payloads[pc.MANIFEST_NAME] = (
+        "\n".join(sorted([*payloads, pc.MANIFEST_NAME])) + "\n").encode("utf-8")
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for name, payload in payloads.items():
+            zf.writestr(name, payload)
+
+    temp_dir = tmp_path / "Temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(portable_update.tempfile, "gettempdir",
+                        lambda: str(temp_dir))
+
+    temp_copy = temp_dir / portable_update.TEMP_COPY_NAME
+    return app_dir, zip_path, temp_copy
+
+
+def test_the_updater_is_launched_outside_the_app_tree(tree, monkeypatch):
+    """A child inherits this process's working directory, and Windows refuses
+    to rename a directory that some process's cwd lives in - launching the
+    updater from inside the app folder is exactly what made every update fail
+    on its first rename. PyInstaller's marks of the frozen parent never ride
+    along either: the fresh updater image must not read itself as a child."""
+    app_dir, zip_path, _temp_copy = tree
+    monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", "C:\\stale")
+    captured = {}
+
+    def fake_popen(argv, **kwargs):
+        captured["argv"], captured["kwargs"] = argv, kwargs
+        return object()
+
+    monkeypatch.setattr(portable_update.subprocess, "Popen", fake_popen)
+
+    portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+
+    cwd = Path(captured["kwargs"]["cwd"])
+    assert cwd != app_dir and app_dir not in cwd.parents
+    env = captured["kwargs"]["env"]
+    assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+    assert "_PYI_APPLICATION_HOME_DIR" not in env
+
+
+def test_happy_path_stages_record_copies_updater_and_launches(tree, monkeypatch):
+    launched = []
+    monkeypatch.setattr(portable_update, "_launch",
+                        lambda argv: launched.append(argv))
+    app_dir, zip_path, temp_copy = tree
+
+    portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+
+    # The updater copy runs from %TEMP%, NOT the bundled one, and is
+    # byte-equal; the argv hands it the app folder it owns.
+    assert launched == [[str(temp_copy), str(app_dir)]]
+    assert temp_copy.read_bytes() == UPDATER_BYTES
+
+    record = json.loads((app_dir / pc.PORTABLE_DATA_DIR_NAME
+                         / pc.PENDING_UPDATE_FILE).read_text(encoding="utf-8"))
+    assert tuple(record) == pc.RECORD_FIELDS
+    assert record == {
+        "protocol": pc.UPDATER_PROTOCOL_VERSION,
+        "state": "staged",
+        "target_version": "2.0.0.1",
+        "zip_sha256": pc.sha256_file(zip_path),
+        "zip_path": str(zip_path),
+        "updater_temp_path": str(temp_copy),
+        "attempts": 0,
+        "pid": os.getpid(),
+    }
+
+
+def test_a_read_only_updater_source_stages_a_writable_copy(tree, monkeypatch):
+    """copy2 preserves the read-only attribute, and the boot heal probes
+    liveness by write-opening the staged copy: a read-only staged copy
+    would read as a RUNNING image for the whole cap. The stager clears the
+    attribute, so a dead copy probes dead (the real probe drives this)."""
+    app_dir, zip_path, temp_copy = tree
+    source = app_dir / pc.UPDATER_EXE_NAME
+    os.chmod(source, stat.S_IREAD)
+    monkeypatch.setattr(portable_update, "_launch", lambda argv: None)
+    try:
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+        assert pc._updater_process_alive(temp_copy) is False
+    finally:
+        os.chmod(source, stat.S_IWRITE)
+
+
+def test_app_written_record_passes_the_updater_reader(tree, monkeypatch):
+    """The staging half cannot invent a record the standalone updater
+    refuses: um._read_record validates the app-written file, and _verify_zip
+    re-verifies the staged zip against the record's digest (the round trip
+    both sides of the protocol depend on)."""
+    app_dir, zip_path, _ = tree
+    monkeypatch.setattr(portable_update, "_launch", lambda argv: None)
+    portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+
+    record, record_path = um._read_record(app_dir)
+    assert record_path.name == pc.PENDING_UPDATE_FILE
+    assert record["target_version"] == "2.0.0.1"
+    with um._verify_zip(record) as zf:
+        assert zf.namelist()
+
+
+def test_missing_bundled_updater_refuses_without_writing(tree):
+    app_dir, zip_path, temp_copy = tree
+    (app_dir / pc.UPDATER_EXE_NAME).unlink()
+
+    with pytest.raises(portable_update.PortableApplyError, match="missing"):
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+
+    assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
+                / pc.PENDING_UPDATE_FILE).exists()
+    assert not temp_copy.exists()
+
+
+def test_locked_temp_copy_refuses_with_running_copy_hint(tree, monkeypatch):
+    """A copy locked for execution defeats the temp write; the refusal says
+    what to look for instead of a bare Windows copy error. The locked exe
+    is simulated at the same seam (copy2) a real lock surfaces through."""
+    app_dir, zip_path, _ = tree
+
+    def copy_onto_locked(src, dst):
+        raise PermissionError(5, "Access is denied", str(dst))
+
+    monkeypatch.setattr(portable_update.shutil, "copy2", copy_onto_locked)
+
+    with pytest.raises(portable_update.PortableApplyError,
+                       match="another copy"):
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+
+    assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
+                / pc.PENDING_UPDATE_FILE).exists()
+
+
+def test_missing_zip_refuses_before_anything(tree):
+    app_dir, zip_path, temp_copy = tree
+    gone = zip_path.parent / "ShamsiTrayPortable-9.9.9.zip"
+
+    with pytest.raises(portable_update.PortableApplyError,
+                       match="unreadable"):
+        portable_update.stage_and_launch(app_dir, gone, "9.9.9")
+
+    assert list(temp_copy.parent.iterdir()) == []
+    assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
+                / pc.PENDING_UPDATE_FILE).exists()
+
+
+def test_unreadable_zip_refuses(tree, tmp_path):
+    """An unreadable zip hashes to None: sha256_file answers None on a
+    folder stand-in, and the apply refuses on the same gate as a missing
+    file."""
+    app_dir, zip_path, temp_copy = tree
+    impostor = tmp_path / "not-a-file.zip"
+    impostor.mkdir()
+
+    with pytest.raises(portable_update.PortableApplyError,
+                       match="unreadable"):
+        portable_update.stage_and_launch(app_dir, impostor, "9.9.9")
+
+    assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
+                / pc.PENDING_UPDATE_FILE).exists()
+
+
+def test_record_write_failure_removes_the_temp_copy(tree, monkeypatch):
+    app_dir, zip_path, temp_copy = tree
+
+    def boom(path, record):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pc, "write_pending_record", boom)
+
+    with pytest.raises(portable_update.PortableApplyError, match="record"):
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+
+    assert not temp_copy.exists()
+    assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
+                / pc.PENDING_UPDATE_FILE).exists()
+
+
+def test_launch_failure_removes_record_and_temp_copy(tree, monkeypatch):
+    """A refused launch is the last chance to leave no half-staged update:
+    the app stays running and the record the launcher never consumed is
+    un-written so it cannot re-offer on a later boot."""
+    app_dir, zip_path, temp_copy = tree
+
+    def boom(argv):
+        raise OSError("spawn refused")
+
+    monkeypatch.setattr(portable_update, "_launch", boom)
+
+    with pytest.raises(portable_update.PortableApplyError, match="launch"):
+        portable_update.stage_and_launch(app_dir, zip_path, "2.0.0.1")
+
+    assert not (app_dir / pc.PORTABLE_DATA_DIR_NAME
+                / pc.PENDING_UPDATE_FILE).exists()
+    assert not temp_copy.exists()
