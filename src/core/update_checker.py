@@ -55,7 +55,9 @@ DAY_MS = 24 * 60 * 60 * 1000
 # The release's own words, reduced to what the update ask can show: a changelog
 # is prose written for a browser, and the offer card is 340px wide. A release
 # publisher appends the artifact digests AFTER the human notes, so the reader
-# stops at that heading instead of printing hashes into a dialog.
+# skips that section (and anything pointing at `SHA256SUMS.txt`) rather than
+# printing hashes into a dialog - but resumes at the next heading, because the
+# prose a publisher puts below the digests is still the release's own words.
 RELEASE_NOTES_MAX_LINES = 8
 # One source line's runaway guard, never a display budget: the card wraps its
 # text, so a normal sentence must pass through whole. This bounds a pasted URL
@@ -67,6 +69,9 @@ RELEASE_NOTES_BULLET = "• "
 _RELEASE_NOTES_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _RELEASE_NOTES_HEADING_RE = re.compile(r"^#{1,6}\s*")
 _RELEASE_NOTES_SHA_HEADING_RE = re.compile(r"^sha-?256\b", re.IGNORECASE)
+# A line that only points at the digest file: machine data about the artifacts,
+# never something the offer's reader needs.
+_RELEASE_NOTES_SUMS_RE = re.compile(r"sha-?256\s*sums", re.IGNORECASE)
 _RELEASE_NOTES_BULLET_RE = re.compile(r"^\s*(?:[-*+•]|\d+[.)])\s+")
 _RULE_CHARS = set("-*_= ")
 
@@ -289,18 +294,24 @@ def release_notes_excerpt(body: str) -> str:
     Markdown is not the app's to render, so headings lose their marks, links
     keep their text, emphasis and code ticks go, and fenced blocks (where a
     publisher's digests live) are dropped whole. A list item keeps a «•» so
-    the changes read as a list. The excerpt ENDS at a SHA256 heading:
-    everything below it is machine data about the artifacts, never something a
-    reader of the offer needs. The result is bounded to
-    ``RELEASE_NOTES_MAX_LINES`` lines; the card wraps them, so a line is only
-    cut when it runs away past ``RELEASE_NOTES_LINE_CHARS``, and then at a word
-    boundary. "" means the release carried nothing a reader could use, and the
-    offer then shows no notes at all.
+    the changes read as a list. A SHA256 section is machine data about the
+    artifacts and is skipped whole - the heading, its digest list and the
+    line pointing at ``SHA256SUMS.txt`` - but the publisher's prose usually
+    continues BELOW it (the app's own releases end with an «Updating» note),
+    and that prose is still the release's own words, so the walk resumes at
+    the next heading instead of stopping there. A release whose only text
+    was that digest block would otherwise offer an entirely blank notes
+    area. The result is bounded to ``RELEASE_NOTES_MAX_LINES`` lines; the card
+    wraps them, so a line is only cut when it runs away past
+    ``RELEASE_NOTES_LINE_CHARS``, and then at a word boundary. "" means the
+    release carried nothing a reader could use, and the offer then shows no
+    notes at all.
     """
     if not body:
         return ""
     lines = []
     in_fence = False
+    skipping_digests = False
     for raw in str(body).replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         line = raw.strip()
         if line.startswith(("```", "~~~")):
@@ -311,10 +322,17 @@ def release_notes_excerpt(body: str) -> str:
         if set(line) <= _RULE_CHARS:
             continue  # a horizontal rule says nothing
         line = _RELEASE_NOTES_LINK_RE.sub(r"\1", line)
+        is_heading = bool(_RELEASE_NOTES_HEADING_RE.match(line))
         line = _RELEASE_NOTES_HEADING_RE.sub("", line)
         line = re.sub(r"\*\*|__|`", "", line).strip()
-        if _RELEASE_NOTES_SHA_HEADING_RE.match(line):
-            break
+        if is_heading:
+            # Only another heading ends the digest section; its own heading
+            # starts it and is not prose either.
+            skipping_digests = bool(_RELEASE_NOTES_SHA_HEADING_RE.match(line))
+            if skipping_digests:
+                continue
+        if skipping_digests or _RELEASE_NOTES_SUMS_RE.search(line):
+            continue
         bulleted = bool(_RELEASE_NOTES_BULLET_RE.match(line))
         line = _RELEASE_NOTES_BULLET_RE.sub("", line).strip()
         if not line or line.lower().startswith("full changelog"):

@@ -22,6 +22,11 @@ from core.update_checker import (APP_STATE_CURRENT, APP_STATE_FAILED,
                                  is_newer_version, is_prerelease_tag,
                                  is_safe_download_url, release_notes_excerpt,
                                  should_notify, update_download_path)
+
+# tmp_path lives under the real %LOCALAPPDATA%\Temp, which is also a temp
+# root, so the "outside the temp dir" fixture below needs it pointed away.
+pytestmark = pytest.mark.usefixtures("isolated_local_temp")
+
 # --- pure helpers (kept from the original suite) ------------------------------
 
 
@@ -123,12 +128,37 @@ def test_release_notes_excerpt_flattens_markdown():
         "• Fix portable staging")
 
 
-def test_release_notes_excerpt_stops_at_the_digest_block():
+def test_release_notes_excerpt_skips_the_digest_section_only():
     """A publisher appends the artifact digests after the human notes; the
-    offer never prints hashes into its card."""
+    offer never prints hashes into its card - and the prose below them is
+    still the release's own words, so it survives."""
     body = ("### Changes\n\n- one thing\n\n### SHA256\n\n```text\n"
-            "abc  ShamsiTraySetup-1.4.1.exe\n```\n\ntrailing words")
-    assert release_notes_excerpt(body) == "Changes\n• one thing"
+            "abc  ShamsiTraySetup-1.4.1.exe\n```\n\n"
+            "The same list rides this release as `SHA256SUMS.txt`.\n\n"
+            "### Updating\n\n- **Portable copy**: replace the folder")
+    assert release_notes_excerpt(body) == (
+        "Changes\n• one thing\nUpdating\n• Portable copy: replace the folder")
+
+
+def test_release_notes_excerpt_of_the_shipped_release_body():
+    """The body the app's own release workflow publishes.
+
+    GitHub's generated notes are only a changelog link when a tag carries no
+    commits, so the digest block was the body's first real section - and a cut
+    there left the offer with no notes at all, which is what a user sees as a
+    missing notes area."""
+    body = (
+        "**Full Changelog**: https://github.com/x/y/compare/v1.0.0...v1.1.0\n"
+        "\n### SHA256\n\n```text\n"
+        "c3948d0988214684d7a4629c73fd303183793a5aea3763b9d07ec7c4e89b0e61  ShamsiTrayPortable-1.4.7.zip\n"
+        "```\n\nThe same list rides this release as `SHA256SUMS.txt`.\n"
+        "\n### Updating\n"
+        "\n- **Installed copy**: download `ShamsiTraySetup-*.exe` below and run it.\n"
+        "- **Portable copy**: replace the folder with the extracted zip.\n")
+    assert release_notes_excerpt(body) == (
+        "Updating\n"
+        "• Installed copy: download ShamsiTraySetup-*.exe below and run it.\n"
+        "• Portable copy: replace the folder with the extracted zip.")
 
 
 def test_release_notes_excerpt_drops_fences_rules_and_html():

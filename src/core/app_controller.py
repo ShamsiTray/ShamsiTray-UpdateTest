@@ -38,6 +38,7 @@ from core.reminder_engine import (
     reminder_map,
     snooze_until,
 )
+from portable_common import app_folder_in_temp
 from ui.windows.calendar_window import PersianCalendarWidget
 from ui.windows.converter_window import DateConverterWindow
 from ui.windows.date_distance_window import DateDistanceWindow
@@ -756,6 +757,11 @@ class SystemTrayIcon(QSystemTrayIcon):
         ignore / remind later), built by hand so a manual round landing
         mid-popup can raise it instead of stacking a second window.
 
+        A payload an earlier round already downloaded and verified skips both
+        halves of that story: asking for a download that would immediately
+        answer "already here" is a click that buys nothing, so that round
+        presents the apply decision alone, in its own words.
+
         The popup outranks the round notices: an open update-check notice is
         dismissed before the ask appears, and the re-entrancy guard answers
         any second arrival while one is up. The chosen download begins the
@@ -770,6 +776,21 @@ class SystemTrayIcon(QSystemTrayIcon):
             return
         self._update_dialog_open = True
         try:
+            blocked = self._temp_folder_refusal()
+            if blocked:
+                logger.info(
+                    "Update %s offered to a copy running from the machine's "
+                    "temp dir (%s); no offer presented.",
+                    version, APP_CONFIG.APP_DIR)
+                self._notify_temp_folder_refusal(blocked, UPDATE_CHECK_NOTICE_KEY)
+                return
+            ready_payload = self._verified_payload(asset_url, sha256)
+            if ready_payload:
+                logger.info(
+                    f"Update {version} is already downloaded and verified; "
+                    f"offering the apply alone.")
+                self._offer_apply(ready_payload, version, downloaded_now=False)
+                return
             # Themed three-way ask (the stock QMessageBox ignored the palette):
             # download = accent, ignore = red (it silences this version),
             # remind later = quiet ghost. Rotate glyph marks it as an update.
@@ -825,6 +846,54 @@ class SystemTrayIcon(QSystemTrayIcon):
             self.settings.setValue(APP_CONFIG.IGNORED_UPDATE_VERSION_SETTING_KEY, version)
             logger.info(f"Update to {version} will no longer be announced automatically.")
 
+    # --- update payloads ---------------------------------------------------------
+
+    def _verified_payload(self, asset_url: str, sha256: str) -> str:
+        """The release's asset already sitting in temp, digest-matched, or "".
+
+        One owner for the reuse rule: a copy on disk is only the shipped file
+        when the release's own digest says so, and without a digest there is
+        nothing to verify against, so the safe answer is a fresh download.
+        """
+        if not asset_url or not sha256:
+            return ""
+        destination = update_download_path(asset_url)
+        if not destination.exists():
+            return ""
+        existing_digest = file_sha256(destination)
+        if existing_digest is None or existing_digest.lower() != sha256.lower():
+            return ""
+        return str(destination)
+
+    def _temp_folder_refusal(self) -> str:
+        """The explanation for a copy that must not update itself, or "".
+
+        A portable copy launched from inside the zip runs from the folder
+        Explorer unpacked into temp, and it carries the bundle's own
+        ``portable.flag``, so it resolves as portable and would swap that
+        throwaway tree: the app reports success, Windows deletes the folder
+        later, and the zip the user actually holds was never touched. Asked at
+        the offer (before a download is spent on an update that cannot land)
+        and again at the apply (a payload an earlier round fetched reaches it
+        without passing the offer).
+        """
+        if not APP_CONFIG.IS_PORTABLE_BUILD:
+            return ""
+        if not app_folder_in_temp(APP_CONFIG.APP_DIR):
+            return ""
+        return ("این نسخه از داخل فایل zip اجرا شده و در پوشه موقت ویندوز قرار "
+                "دارد. بروزرسانی روی همین پوشه انجام می‌شود و با پاک شدن آن از "
+                "بین می‌رود. فایل zip را در یک پوشه معمولی استخراج کنید و "
+                "برنامه را از همان جا اجرا کنید.")
+
+    def _notify_temp_folder_refusal(self, detail: str, key: str):
+        ConfirmDialog.notify(
+            None, "بروزرسانی ممکن نیست",
+            "این نسخه از داخل فایل zip اجرا شده است.",
+            detail=detail, danger=False,
+            glyph=APP_CONFIG.FAS.FA_CIRCLE_INFO,
+            key=key, screen=self._tray_screen())
+
     def _download_update(self, version: str, asset_url: str, sha256: str):
         """Start the verified update download for a release, or land on
         an existing copy of it.
@@ -849,15 +918,11 @@ class SystemTrayIcon(QSystemTrayIcon):
         # already carries - so a reused copy is the file GitHub shipped, never
         # a renamed stand-in.
         destination = update_download_path(asset_url)
-        # Reuse an already-downloaded asset when its digest matches the
-        # release. Without a digest there is nothing to verify against, so the
-        # safe path is a fresh download.
-        if sha256 and destination.exists():
-            existing_digest = file_sha256(destination)
-            if existing_digest is not None and existing_digest.lower() == sha256.lower():
-                logger.info(f"Update for {version} already downloaded and verified: {destination}")
-                self._on_update_downloaded(str(destination), version)
-                return
+        reused = self._verified_payload(asset_url, sha256)
+        if reused:
+            logger.info(f"Update for {version} already downloaded and verified: {reused}")
+            self._on_update_downloaded(reused, version)
+            return
         # Same ruler as the popup above: no owner window, so the progress card
         # decides its own geometry - centered on the tray's screen, never
         # inside the active popup. The card also narrows itself to that screen
@@ -908,8 +973,17 @@ class SystemTrayIcon(QSystemTrayIcon):
         archive - and offers the updater staging instead.
         """
         self._close_download_dialog()
+        self._offer_apply(path, version, downloaded_now=True)
+
+    def _offer_apply(self, path: str, version: str, downloaded_now: bool):
+        """The flavor's apply ask, and the act it guards.
+
+        ``downloaded_now`` only words the card: a payload an earlier round
+        fetched is already the verified file, so its ask says it is here
+        rather than announcing a download that just finished.
+        """
         if APP_CONFIG.IS_PORTABLE_BUILD:
-            self._offer_portable_apply(path, version)
+            self._offer_portable_apply(path, version, downloaded_now)
             return
         # Remember what this file is FOR before asking: the first boot
         # already running that version is the install's proof and deletes
@@ -917,9 +991,12 @@ class SystemTrayIcon(QSystemTrayIcon):
         # setup from Explorer later.
         self.settings.setValue(APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY, path)
         self.settings.setValue(APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, version)
+        title = "دانلود کامل شد" if downloaded_now else "بروزرسانی آماده است"
+        question = ("نصب‌کننده اجرا شود؟" if downloaded_now
+                    else f"نسخه {version} از قبل دریافت شده است. نصب‌کننده اجرا شود؟")
         # The installer is never run unless the user asks for it here.
         run_requested = ConfirmDialog.ask(
-            None, "دانلود کامل شد", "نصب‌کننده اجرا شود؟",
+            None, title, question,
             glyph=APP_CONFIG.FAS.FA_ARROWS_ROTATE, danger=False,
             confirm_text="اجرا", cancel_text="بعداً",
             screen=self._tray_screen())
@@ -929,8 +1006,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         else:
             logger.info(f"Installer saved to {path}")
 
-    def _offer_portable_apply(self, zip_path: str, version: str):
-        """The portable half of a verified download: user ask, stage, launch,
+    def _offer_portable_apply(self, zip_path: str, version: str,
+                              downloaded_now: bool = True):
+        """The portable half of a verified payload: user ask, stage, launch,
         quit - in that order, and only that far.
 
         The ask names the version so a declined apply is an informed no; the
@@ -940,8 +1018,19 @@ class SystemTrayIcon(QSystemTrayIcon):
         running: quitting is step four, after the OS accepted the launch -
         from then on the updater owns the swap and this process only dies.
         """
+        blocked = self._temp_folder_refusal()
+        if blocked:
+            logger.warning(
+                "Portable update refused: the app folder (%s) sits in the "
+                "machine's temp dir, so a swap there would be thrown away.",
+                APP_CONFIG.APP_DIR)
+            self._notify_temp_folder_refusal(blocked, PORTABLE_APPLY_NOTICE_KEY)
+            return
+        title = "دانلود کامل شد" if downloaded_now else "بروزرسانی آماده است"
+        question = (f"بروزرسانی به نسخه {version} اعمال شود؟" if downloaded_now
+                    else f"بروزرسانی به نسخه {version} از قبل دریافت شده است. اعمال شود؟")
         apply_requested = ConfirmDialog.ask(
-            None, "دانلود کامل شد", f"بروزرسانی به نسخه {version} اعمال شود؟",
+            None, title, question,
             glyph=APP_CONFIG.FAS.FA_ARROWS_ROTATE, danger=False,
             confirm_text="اعمال", cancel_text="بعداً",
             screen=self._tray_screen())

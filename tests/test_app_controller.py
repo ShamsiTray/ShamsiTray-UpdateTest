@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication
 
 import core.app_controller as controller_module
 import core.event_service as event_service_module
+import portable_common as pc
 import ui.widgets.confirm_card as confirm_card_module
 import ui.widgets.tray_menu as tray_menu_module
 from config import APP_CONFIG
@@ -326,7 +327,7 @@ def test_update_popup_dismisses_open_round_notice(tray, monkeypatch):
     assert dismissed == [controller_module.UPDATE_CHECK_NOTICE_KEY]
 
 
-
+def test_update_popup_dialog_open_guard(tray, monkeypatch):
     tray._update_dialog_open = True
     chosen = []
     monkeypatch.setattr(controller_module.ConfirmDialog, "choose",
@@ -2617,6 +2618,186 @@ def test_download_update_redownloads_on_digest_mismatch(tray, monkeypatch, tmp_p
                           hashlib.sha256(b"fresh").hexdigest())
 
     assert len(download_calls) == 1        # stale file: re-download
+
+
+# --- the payload an earlier round already fetched --------------------------------------
+
+
+def _seed_payload(monkeypatch, tmp_path, name: str = "ShamsiTrayPortable-9.9.9.zip"):
+    """Pin the payload's landing spot to the tmp tree, with its real digest."""
+    import hashlib
+
+    payload = tmp_path / name
+    payload.write_bytes(b"release bytes")
+    monkeypatch.setattr(controller_module, "update_download_path", lambda url: payload)
+    return payload, hashlib.sha256(b"release bytes").hexdigest()
+
+
+def test_a_downloaded_payload_offers_the_apply_alone(tray, monkeypatch, tmp_path):
+    """The check's two halves collapse into one card.
+
+    Offering a download whose click would immediately answer "already here"
+    costs the user a round trip through a progress card that never appears -
+    and a second modal that repeats the first. The stored payload's round
+    presents the apply decision alone, worded as what it is."""
+    payload, digest = _seed_payload(monkeypatch, tmp_path)
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    asked = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: asked.append(a) or False))
+    offer_built = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered",
+                        lambda *a, **k: offer_built.append(a) or 0)
+
+    tray._show_update_popup("9.9.9", "http://x/ShamsiTrayPortable-9.9.9.zip",
+                            digest)
+
+    assert offer_built == []                 # no three-way offer
+    assert len(asked) == 1                   # one card, not the offer + apply
+    title, message = asked[0][1], asked[0][2]
+    assert title == "بروزرسانی آماده است"
+    assert "از قبل دریافت شده است" in message
+    assert "۹.۹.۹" in message or "9.9.9" in message
+    assert not tray._update_dialog_open      # the guard is released
+
+
+def test_the_ready_card_applies_the_stored_payload(tray, monkeypatch, tmp_path):
+    """Applying from that one card stages the payload that is already on disk -
+    quit stays the last step, after the OS accepted the updater launch."""
+    payload, digest = _seed_payload(monkeypatch, tmp_path)
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", r"D:\ShamsiTrayPortable")
+    order = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: True))
+    monkeypatch.setattr(controller_module.portable_update, "stage_and_launch",
+                        lambda app_dir, zip_path, version, from_version:
+                        order.append(("stage", str(zip_path), version)))
+    monkeypatch.setattr(controller_module.QApplication, "quit",
+                        staticmethod(lambda: order.append("quit")))
+
+    tray._show_update_popup("9.9.9", "http://x/ShamsiTrayPortable-9.9.9.zip",
+                            digest)
+
+    assert order == [("stage", str(payload), "9.9.9"), "quit"]
+
+
+def test_the_ready_card_words_the_installer_ask_for_a_stored_setup(
+        tray, monkeypatch, tmp_path):
+    """An installed copy's stored setup is offered as a stored setup too, and
+    the run record is still written before the ask."""
+    payload, digest = _seed_payload(monkeypatch, tmp_path,
+                                    "ShamsiTraySetup-9.9.9.exe")
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", False)
+    asked = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: asked.append(a) or False))
+
+    tray._show_update_popup("9.9.9", "http://x/ShamsiTraySetup-9.9.9.exe", digest)
+
+    assert len(asked) == 1
+    assert asked[0][1] == "بروزرسانی آماده است"
+    assert "از قبل دریافت شده است" in asked[0][2]
+    assert tray.settings.value(
+        APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY) == str(payload)
+    assert tray.settings.value(
+        APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY) == "9.9.9"
+
+
+def test_a_tampered_payload_is_not_reused(tray, monkeypatch, tmp_path):
+    """The reuse rule is the digest, and only the digest: bytes that no longer
+    match - and a release that published none - both mean a fresh download."""
+    payload, digest = _seed_payload(monkeypatch, tmp_path)
+    payload.write_bytes(b"tampered")
+    assert tray._verified_payload(
+        "http://x/ShamsiTrayPortable-9.9.9.zip", digest) == ""
+    assert tray._verified_payload(
+        "http://x/ShamsiTrayPortable-9.9.9.zip", "") == ""
+    payload.write_bytes(b"release bytes")
+    assert tray._verified_payload(
+        "http://x/ShamsiTrayPortable-9.9.9.zip", digest) == str(payload)
+
+
+# --- the copy that runs from a temp folder -----------------------------------------------
+
+
+def test_a_copy_running_from_temp_is_not_offered_an_update(
+        tray, monkeypatch, tmp_path):
+    """The zip-launch case, refused where it costs nothing.
+
+    Explorer unpacks a bundle into temp before running it, and the bundle
+    carries its own portable marker, so that copy resolves as portable and
+    would swap a folder Windows may delete: the app would report success
+    while the zip the user actually holds never changed. The offer is the
+    first seat that can answer that - and it answers before a download is
+    paid for."""
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", str(tmp_path))
+    notices, offered, downloads = [], [], []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "notify",
+                        staticmethod(lambda *a, **k: notices.append((a, k))))
+    monkeypatch.setattr(controller_module.ConfirmDialog, "exec_centered",
+                        lambda *a, **k: offered.append(a) or 0)
+    monkeypatch.setattr(tray, "_download_update",
+                        lambda *a, **k: downloads.append(a))
+
+    tray._show_update_popup("9.9.9", "http://x/ShamsiTrayPortable-9.9.9.zip", "sha")
+
+    assert offered == []        # no three-way offer
+    assert downloads == []      # and no bandwidth spent on it
+    assert len(notices) == 1
+    parent, title, message = notices[0][0]
+    assert parent is None
+    assert title == "بروزرسانی ممکن نیست"
+    assert "zip" in message
+    assert notices[0][1]["key"] == controller_module.UPDATE_CHECK_NOTICE_KEY
+    assert not tray._update_dialog_open          # the guard is released
+
+
+def test_the_temp_copy_apply_refuses_before_anything_is_staged(
+        tray, monkeypatch, tmp_path):
+    """The apply's own gate: a payload an earlier round fetched reaches the
+    apply without passing the offer, and there nothing is written, launched
+    or quit - the ask is not even shown."""
+    payload = tmp_path / "ShamsiTrayPortable-9.9.9.zip"
+    payload.write_bytes(b"release bytes")
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", str(tmp_path))
+    notices = _notify_recorder(monkeypatch)
+    staged, asked = [], []
+    monkeypatch.setattr(controller_module.portable_update, "stage_and_launch",
+                        lambda *a, **k: staged.append(a))
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: asked.append(a) or True))
+
+    tray._offer_portable_apply(str(payload), "9.9.9", downloaded_now=False)
+
+    assert asked == []          # the ask is not reached
+    assert staged == []         # no record, no updater launch
+    assert len(notices) == 1
+    assert notices[0][0][1] == "بروزرسانی ممکن نیست"
+    assert notices[0][1]["key"] == controller_module.PORTABLE_APPLY_NOTICE_KEY
+
+
+def test_an_extracted_copy_keeps_the_ordinary_offer(
+        tray, monkeypatch, tmp_path):
+    """Only a folder under temp is refused - the same tree in a normal folder
+    (and every installed copy) keeps the offer it always had."""
+    fake_temp = tmp_path / "fake-temp"
+    fake_temp.mkdir()
+    monkeypatch.setattr(pc, "temp_roots", lambda: (fake_temp,))
+    monkeypatch.setattr(APP_CONFIG, "IS_PORTABLE_BUILD", True)
+    extracted = tmp_path / "ShamsiTrayPortable-9.9.9"
+    extracted.mkdir()
+    monkeypatch.setattr(APP_CONFIG, "APP_DIR", str(extracted))
+    notices = _notify_recorder(monkeypatch)
+    _answer_update_popup(tray, monkeypatch, None)
+
+    tray._show_update_popup("9.9.9", "http://x/ShamsiTrayPortable-9.9.9.zip", "")
+
+    assert notices == []
+    assert not tray._update_dialog_open
 
 
 # --- event add/remove guards -----------------------------------------------------------
