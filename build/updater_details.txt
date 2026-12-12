@@ -21,11 +21,11 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'ShamsiTray'),
           StringStruct('FileDescription', 'ShamsiTrayTest Updater'),
-          StringStruct('FileVersion', '1.4.6.0'),
+          StringStruct('FileVersion', '1.4.7.0'),
           StringStruct('LegalCopyright', 'Copyright © 2025 - ShamsiTray'),
           StringStruct('OriginalFilename', 'ShamsiTrayTestUpdater.exe'),
           StringStruct('ProductName', 'ShamsiTrayTest'),
-          StringStruct('ProductVersion', '1.4.6.0'),
+          StringStruct('ProductVersion', '1.4.7.0'),
         ]
       )
     ]),
