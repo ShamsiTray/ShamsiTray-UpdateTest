@@ -1,8 +1,8 @@
 # App Details
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 4, 4, 0),
-    prodvers=(1, 4, 4, 0),
+    filevers=(1, 4, 5, 0),
+    prodvers=(1, 4, 5, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x4,
@@ -17,11 +17,11 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'ShamsiTray'),
           StringStruct('FileDescription', 'ShamsiTrayTest'),
-          StringStruct('FileVersion', '1.4.4.0'),
+          StringStruct('FileVersion', '1.4.5.0'),
           StringStruct('LegalCopyright', 'Copyright © 2025 - ShamsiTray'),
           StringStruct('OriginalFilename', 'ShamsiTrayTest.exe'),
           StringStruct('ProductName', 'ShamsiTrayTest'),
-          StringStruct('ProductVersion', '1.4.4.0'),
+          StringStruct('ProductVersion', '1.4.5.0'),
         ]
       )
     ]),
