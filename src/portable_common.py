@@ -1,0 +1,925 @@
+"""
+Portable Shared Primitives (Qt-free by contract)
+------------------------------------------------
+
+The one module the whole portable story imports: the single-source updater
+exe (plain ctypes, no Qt), the running app (through core/portable_update)
+and the packaging script on the developer's machine.
+
+It must never import config, themes or anything Qt: the updater's
+self-check (`banned_runtime_modules`) treats those names in ``sys.modules``
+as a build failure, so this module stays stdlib-only and the app re-exports
+the flavor constants from here instead of the other way around.
+"""
+from pathlib import Path, PurePosixPath
+import ctypes
+import hashlib
+import json
+import logging
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import unicodedata
+from dataclasses import dataclass, field
+from typing import Iterable, List, Optional, Tuple
+
+_log = logging.getLogger(__name__)
+
+# --- bundle identity ---------------------------------------------------------
+
+# The marker binds a shipped folder to portable flavor (config re-exports
+# these; the folder NOT importing config is why the names live here).
+PORTABLE_MARKER_FILE = "portable.flag"
+PORTABLE_DATA_DIR_NAME = "Data"
+
+# The app executable every bundle must carry (its version resource is the
+# postcondition the updater verifies before launching the swapped-in tree).
+APP_EXE_NAME = "ShamsiTrayTest.exe"
+
+# The manifest rides every portable bundle: every file the packager shipped,
+# one full relative path per line. It is written read-only and is never
+# regenerated from the directory afterwards - it is the allowlist the swap
+# verifies against, so a missing or unparsable manifest means "unknown" and
+# refuses auto-apply. It is a safety net against accidental loss, not a
+# security boundary (anyone who can edit it can already replace the exe).
+MANIFEST_NAME = "bundle_manifest.txt"
+
+# Schema version of Data/pending_update.json (the staging record the app
+# writes before launching the updater and the next boot reads). Bump on any
+# record-shape change.
+UPDATER_PROTOCOL_VERSION = 1
+PENDING_UPDATE_FILE = "pending_update.json"
+
+# The two transient siblings the updater's swap renames through: the staged
+# new tree (.new) and the retired previous tree (.old). Spell them once —
+# the updater's swap and recovery message and the app's boot self-heal must
+# name the same folders.
+STAGING_SUFFIX = ".new"
+BACKUP_SUFFIX = ".old"
+
+
+def update_scratch_dirs(app_dir) -> Tuple[Path, Path]:
+    """(staging, backup) siblings of `app_dir` the swap renames through."""
+    app_dir = Path(app_dir)
+    return (app_dir.parent / f"{app_dir.name}{STAGING_SUFFIX}",
+            app_dir.parent / f"{app_dir.name}{BACKUP_SUFFIX}")
+
+# The app's single-instance contention exit (src/main.py). The constant lives
+# in this Qt-free leaf because the updater's launch-confirm window reads it,
+# and the updater can never import the app's own config module. The value
+# stays outside the updater's exit contract (0-4) so a code can never mean
+# two things.
+ALREADY_RUNNING_EXIT = 5
+
+# The boot handoff's failure exit (src/main.py): a boot that healed AFTER the
+# updater's swap was supposed to exit so the updated tree could run, and
+# spawning it failed - the update IS applied, so the boot leaves a notice and
+# this code (the user starts the app themselves). Same contract rule: outside
+# the updater's 0-4 and distinct from the contention 5.
+HANDOFF_FAILED_EXIT = 6
+
+# --- zip extraction hardening ------------------------------------------------
+
+MAX_ZIP_ENTRIES = 20_000  # the one-folder bundle holds a few thousand files
+MAX_PATH_CHARS = 260  # plain MAX_PATH: reject deep-USB overflows, no \\?\ mask
+
+# Names Windows treats as devices whatever the extension (COM0/LPT0 excluded:
+# reserved without digits only from 1-9).
+_DOS_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
+    f"{prefix}{n}" for prefix in ("COM", "LPT") for n in range(1, 10)
+}
+
+
+class ZipEntryError(ValueError):
+    """A zip entry name the extractor must never join onto the app folder."""
+
+
+def validate_zip_entry_name(name: str, root: Optional[os.PathLike] = None) -> None:
+    """Reject any zip entry name unsafe to extract under `root`.
+
+    The rules are the Windows reality of USB sticks and antivirus scanners,
+    not zip spec: entry names carry forward slashes (any backslash is
+    hostile), UTF-8 文 names are NFC-compared by the collision pass, and the
+    path is refused outright (never masked with \\\\?\\) when joining it would
+    cross MAX_PATH, so an extraction never writes halfway by accident.
+
+    `root` is optional so a manifest (relative paths, unknown final root)
+    validates with the same rules minus the length check.
+    """
+    if not name or not isinstance(name, str):
+        raise ZipEntryError(f"empty or non-string entry name: {name!r}")
+    if any(ord(ch) < 0x20 for ch in name) or "\x7f" in name:
+        raise ZipEntryError(f"control character in entry name: {name!r}")
+    if "\\" in name:
+        raise ZipEntryError(f"backslash in entry name: {name!r}")
+    if ":" in name:
+        raise ZipEntryError(f"colon in entry name (drive letter or ADS): {name!r}")
+    if name.startswith("/"):
+        raise ZipEntryError(f"absolute entry name: {name!r}")
+    parts = PurePosixPath(name).parts
+    if any(part in ("", ".", "..") for part in parts):
+        raise ZipEntryError(f"empty or .. segment in entry name: {name!r}")
+    for part in parts:
+        if part != part.rstrip(" ."):
+            raise ZipEntryError(f"trailing dot/space in a name segment: {name!r}")
+        if part.split(".")[0].upper() in _DOS_RESERVED:
+            raise ZipEntryError(f"DOS reserved device name: {name!r}")
+    if root is not None and len(os.path.join(os.fspath(root), *parts)) >= MAX_PATH_CHARS:
+        raise ZipEntryError(f"entry would exceed MAX_PATH ({MAX_PATH_CHARS}): {name!r}")
+
+
+def zip_entry_is_swap_owned(name: str) -> bool:
+    """True for entries the swap provides itself, so the zip must skip them.
+
+    `portable.flag` is copied from the old tree, and `Data/**` is the user's
+    live store moved by rename - neither may be extracted from the zip, or a
+    stale bundle copy would silently clobber current user data.
+    """
+    parts = PurePosixPath(name).parts
+    return name == PORTABLE_MARKER_FILE or parts[0] == PORTABLE_DATA_DIR_NAME
+
+
+def nfc_key(name: str) -> str:
+    """The FAT-safe comparison key of a relative path: NFC, forward slashes."""
+    return unicodedata.normalize("NFC", name.replace("\\", "/")).casefold()
+
+
+def find_path_conflicts(names: Iterable[str]) -> Optional[str]:
+    """The first conflicting relationship inside a set of relative paths.
+
+    USB sticks are usually FAT/exFAT: case- and NFC-insensitive. Returns a
+    human-readable reason for the first of: duplicate names after
+    NFC+casefold, a file that is also a directory of another entry
+    (`a/b` vs `a/b/c`), or a file and a directory claiming the same stem.
+    None when the set is safe to extract together.
+    """
+    seen: dict = {}
+    for name in names:
+        key = nfc_key(name)
+        parts = PurePosixPath(key).parts
+        # Every ancestor directory of an entry must stay a directory.
+        ancestors = ["/".join(parts[:i]) for i in range(1, len(parts))]
+        for path in (*ancestors, key):
+            expected = "dir" if path in ancestors else "file"
+            prior = seen.get(path)
+            if prior is not None:
+                # A kind mismatch (file vs directory of another entry), or a
+                # repeated file - two files sharing a directory prefix are
+                # the one legal repeat (a common parent folder).
+                if prior != expected or expected == "file":
+                    return path
+                continue
+            seen[path] = expected
+    return None
+
+
+# --- bundle manifest ---------------------------------------------------------
+
+class ManifestError(ValueError):
+    """The bundle manifest is missing, malformed or names an unsafe path."""
+
+
+def parse_manifest(text: str) -> Tuple[str, ...]:
+    """The manifest's file list: NFC relative paths, in file order.
+
+    Full-line `#` comments and blank lines are allowed (the packager writes
+    a comment header). Every line goes through the zip-name rules, so a
+    manifest that names anything the extractor would refuse fails HERE -
+    before a swap trusts it as the allowlist.
+    """
+    entries = []
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            validate_zip_entry_name(line)
+        except ZipEntryError as e:
+            raise ManifestError(f"manifest line {lineno}: {e}") from e
+        entries.append(unicodedata.normalize("NFC", line))
+    return tuple(entries)
+
+
+def bundle_manifest_text(root: os.PathLike) -> str:
+    """The manifest body for a directory: one sorted, NFC, forward-slash
+    relative path per line. Walks every file under `root`; called again
+    after the manifest itself is written it self-lists (idempotent)."""
+    root_path = os.fspath(root)
+    lines = []
+    for dirpath, _dirnames, filenames in os.walk(root_path):
+        rel_dir = os.path.relpath(dirpath, root_path).replace("\\", "/")
+        for filename in filenames:
+            # "." collapses away so top-level files never gain a "./" prefix.
+            lines.append(unicodedata.normalize("NFC", PurePosixPath(rel_dir, filename).as_posix()))
+    return "\n".join(sorted(lines)) + "\n"
+
+
+# --- version resources -------------------------------------------------------
+
+def normalize_version(value: object) -> Optional[str]:
+    """A four-part dotted numeric version string, or None.
+
+    `1.4.0` -> `1.4.0.0`, `1.4.0.1` -> `1.4.0.1`; more than four parts or
+    any non-numeric part (including a pre-release suffix - version
+    RESOURCES never carry one) is None. Comparisons of a release tag
+    against an exe's version resource go through this on both sides.
+    """
+    text = str(value).strip()
+    if not text:
+        return None
+    parts = text.split(".")
+    if len(parts) > 4:
+        return None
+    numbers = []
+    for part in parts:
+        # Version RIDs are ASCII digits only; str.isdigit/int would also take
+        # fullwidth or Arabic-Indic digits, which no Windows resource carries.
+        if not (part.isascii() and part.isdecimal()):
+            return None
+        numbers.append(int(part))
+    numbers.extend([0] * (4 - len(numbers)))
+    return ".".join(str(n) for n in numbers)
+
+
+_VERSION_DLL: Optional[ctypes.WinDLL] = None
+try:  # non-Windows / stripped-down pythons never load it; callers see only None
+    _VERSION_DLL = ctypes.WinDLL("version")
+except (AttributeError, OSError):
+    pass
+
+
+def read_file_version(path: os.PathLike) -> Optional[Tuple[int, int, int, int]]:
+    """The (major, minor, build, revision) product version of a PE file.
+
+    Plain ctypes over Version.dll (the updater bundles no pywin32). None on
+    any failure: no resource, unreadable file, or a fixed-info signature
+    that does not match - the caller treats None as "version unknown".
+    """
+    if _VERSION_DLL is None:
+        return None
+    path_str = os.fspath(path)
+    size = _VERSION_DLL.GetFileVersionInfoSizeW(path_str, None)
+    if not size:
+        return None
+    data = ctypes.create_string_buffer(size)
+    if not _VERSION_DLL.GetFileVersionInfoW(path_str, 0, size, data):
+        return None
+    handle = ctypes.c_void_p()
+    length = ctypes.c_uint()
+    if not _VERSION_DLL.VerQueryValueW(data, "\\", ctypes.byref(handle), ctypes.byref(length)):
+        return None
+    # VS_FIXEDFILEINFO: dwSignature, dwStrucVersion, dwFileVersionMS/LS,
+    # dwProductVersionMS/LS - each version DWORD packs (major, minor) or
+    # (build, revision) as its high/low 16 bits.
+    words = ctypes.cast(handle, ctypes.POINTER(ctypes.c_uint * 6)).contents
+    if words[0] != 0xFEEF04BD:
+        return None
+    return (words[2] >> 16, words[2] & 0xFFFF, words[3] >> 16, words[3] & 0xFFFF)
+
+
+# --- digest verification -----------------------------------------------------
+
+# The updater exe every portable bundle carries; the app (core/portable_update)
+# stages its temp copy from that tree file. Rides the leaf like APP_EXE_NAME.
+UPDATER_EXE_NAME = "ShamsiTrayTestUpdater.exe"
+
+# The pending-update record schema both sides write and read: protocol,
+# staging state, the target release version, the zip + its sha256, the EXACT
+# launched temp updater copy, then the app's pid and its attempt counter.
+# One tuple owns the shape so the app-side stager and the updater's reader
+# cannot drift apart.
+RECORD_FIELDS = ("protocol", "state", "target_version", "zip_sha256",
+                 "zip_path", "updater_temp_path", "attempts", "pid")
+
+
+def write_pending_record(record_path, record: dict) -> None:
+    """The one record writer: fixed key order, atomic replace.
+
+    ``record`` must carry every RECORD_FIELDS entry, with string values (the
+    updater's reader validates them as such). Raises OSError so callers
+    decide the severity: the updater rides a late write best-effort, while
+    the app-side staging refuses the whole apply.
+    """
+    body = json.dumps({key: _record_jsonable(record.get(key)) for key in RECORD_FIELDS},
+                      ensure_ascii=False, indent=2)
+    tmp = Path(record_path).with_name(Path(record_path).name + ".tmp")
+    tmp.write_text(body + "\n", encoding="utf-8")
+    os.replace(tmp, record_path)
+
+
+def _record_jsonable(value):
+    # The updater's in-memory record normalizes zip_path into a Path (the
+    # reader's resolved form); the file every side writes is strings.
+    return str(value) if isinstance(value, os.PathLike) else value
+
+
+# --- boot self-heal -----------------------------------------------------------
+
+@dataclass(frozen=True)
+class HealResult:
+    """What the boot self-heal did; the caller renders the user-facing part.
+
+    ``data_error`` is the OSError text when the Data restore could not run —
+    a danger notice case. No field here is "record re-offered": a leftover
+    record is never re-offered at boot, by construction. ``apply_wait_s`` and
+    ``apply_settle_reason`` are diagnostics only (how long the boot yielded
+    to a live updater before repairing, and how that wait ended) — equality
+    ignores them so assertions on the repairs stay timing-free, and so do
+    ``handoff_required``/``version_read_failed`` (the boot-overlapped-swap
+    verdict; callers assert them directly).
+    """
+    data_restored: bool = False
+    data_error: str = ""
+    record_consumed: bool = False
+    temp_cleared: bool = False
+    apply_wait_s: float = field(default=0.0, compare=False)
+    apply_settle_reason: str = field(default="", compare=False)
+    handoff_required: bool = field(default=False, compare=False)
+    version_read_failed: bool = field(default=False, compare=False)
+
+
+# A boot that arrives while an updater may still be acting on the pending
+# record must not repair under it: the heal's restore rename is exactly the
+# move a mid-swap updater makes itself (Data back from the backup), so a
+# racing boot would take the store out from under the swap and roll a good
+# update back. A record is LIVE while its state says the updater owns it
+# (staged = accepted, verify/stage in flight; applying = the swap window) and
+# the temp copy it names still exists - the updater runs from that copy, so
+# its presence is the one liveness signal the record carries.
+#
+# The wait is driven by that copy, not by a clock: a running image refuses
+# write access (the image section keeps its sharing semantics while mapped;
+# os.open reports the violation as PermissionError/errno 13 - os.open
+# carries no winerror, so the verdict keys on the exception, never on
+# winerror 32), while a dead copy opens. Locked means the updater is alive
+# and the boot keeps waiting; openable on two consecutive samples means it
+# is gone and the boot heals at once (no hold - a dead updater runs no
+# renames). The cap only bounds a live-but-STUCK updater, so it is sized for
+# the updater's worst honest run on a slow stick: the ~100 MB digest
+# re-verify and the staged-tree extract (tens of seconds each), the pid wait
+# (updater_main's PARENT_EXIT_TIMEOUT_MS is 30 s), then the swap and the
+# 2 s launch confirm. A record the updater already settled (state=failed,
+# or a temp copy gone or outside the tempdir) is never live and never waits.
+APPLY_LIVENESS_CAP_S = 180.0
+APPLY_SETTLE_POLL_S = 0.15
+# One settled sample is not enough: mid-swap the record's own path rides the
+# tree renames (app -> .old carries it away, .old/Data -> app brings it back),
+# so a brief absence must not read as "the updater is done". The settled
+# verdict has to hold this long before the wait ends.
+APPLY_SETTLE_HOLD_S = 1.0
+# Consecutive openable samples before the copy counts as dead: the gap
+# between the stager writing the record and the copy's image mapping is
+# real but sub-second, and the stager holds the single-instance lock
+# through both, so only a crashed stager can expose it to a boot.
+APPLY_DEAD_SAMPLES = 2
+_LIVE_RECORD_STATES = ("staged", "applying")
+
+
+def contained_temp_file(path_value) -> Optional[Path]:
+    """A record- or settings-named file, only when it sits inside the
+    machine's temp dir.
+
+    Both the pending record and the installed flavor's cleanup are paths read
+    back from disk, and "delete whatever path it names" would otherwise be an
+    arbitrary-file-delete primitive: a corrupt or hand-edited record must
+    never name a file outside the one place every writer puts its payload.
+    The comparison runs on resolved paths, because a TEMP env can carry an
+    8.3 spelling (..\\RAYLAP~1\\..\\Temp) and one process's gettempdir()
+    string is another's different spelling of the same dir. A ``Path`` is
+    accepted beside the string form: the pending record's own reader
+    normalizes ``zip_path`` into one before this sees it.
+    """
+    try:
+        candidate = Path(os.fspath(path_value))
+    except TypeError:
+        return None
+    if not str(candidate).strip() or not candidate.is_file():
+        return None
+    if not candidate.resolve().is_relative_to(
+            Path(tempfile.gettempdir()).resolve()):
+        return None
+    return candidate
+
+
+def _contained_temp_copy(record: object) -> Optional[Path]:
+    """The record's temp updater copy, only when it sits inside the
+    machine's temp dir.
+
+    Both writers put the copy there, so a record naming anything else is
+    corrupt: the path is neither probeable nor deletable. The containment
+    rule itself lives in ``contained_temp_file``.
+    """
+    temp = record.get("updater_temp_path") if isinstance(record, dict) else None
+    return contained_temp_file(temp)
+
+
+def _live_offer(record_path: Path) -> Optional[dict]:
+    """The pending record while an updater may still be acting on it.
+
+    Live means the state says the updater owns it AND the temp copy it
+    names is contained (see ``_contained_temp_copy``): the copy is the one
+    liveness signal the record carries, and the caller probes it.
+    """
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    if record.get("state") not in _LIVE_RECORD_STATES:
+        return None
+    if _contained_temp_copy(record) is None:
+        return None
+    return record
+
+
+def _updater_process_alive(image_path: Path) -> bool:
+    """Whether a process is running from the image at `image_path`.
+
+    A running image refuses write access; a dead copy opens for write, and
+    a missing one is FileNotFoundError. Every other OSError reads as alive:
+    the wait is cap-bounded, and healing under a possibly-live updater is
+    the worse error. (Windows fact: ERROR_SHARING_VIOLATION and
+    ERROR_ACCESS_DENIED both surface from os.open as PermissionError with
+    errno 13.)
+    """
+    try:
+        fd = os.open(os.fspath(image_path), os.O_RDWR)
+        os.close(fd)
+        return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _log_live_yield(state: object) -> None:
+    # Best-effort and premise-guarded: the caller only reaches this after
+    # _live_offer has just read the record file, which lives inside Data -
+    # so Data exists, and no logging path here can pre-create a dir the
+    # heal needs absent. A diagnostics line must never break the boot.
+    try:
+        _log.info(
+            "portable boot heal: an updater may still be applying the "
+            "staged update (state=%s); yielding before any repair.", state)
+    except Exception:
+        pass
+
+
+def _wait_for_settle(record_path: Path) -> Tuple[float, str]:
+    """Yield to a live updater until it settles; (seconds waited, reason).
+
+    ``"settled"`` means the record stopped being live and STAYED that way
+    for the hold window: the updater consumed it (success), rewrote it to
+    a dead state (a failed rollback), or is gone long enough that its
+    state is stale. ``"updater_died"`` means the recorded temp copy opened
+    for write on ``APPLY_DEAD_SAMPLES`` consecutive samples while the
+    record still said staged/applying - the updater runs from that copy,
+    so an openable copy means it is gone, and there is no hold because a
+    dead updater runs no renames. ``"deadline"`` means the cap expired
+    with the copy still locked: a live-but-stuck updater, healed as the
+    ordinary interrupted-update case. A record that was never live
+    answers ``(0.0, "")`` without waiting.
+    """
+    record = _live_offer(record_path)
+    if record is None:
+        return 0.0, ""
+    _log_live_yield(record.get("state"))
+    start = time.monotonic()
+    settled_since = None
+    dead_streak = 0
+    while time.monotonic() - start < APPLY_LIVENESS_CAP_S:
+        record = _live_offer(record_path)
+        if record is not None:
+            settled_since = None
+            temp_copy = _contained_temp_copy(record)
+            if temp_copy is None:
+                # The copy vanished between the record read and the probe;
+                # the updater ends by unlinking it right after consuming
+                # the record, so this reads as its endgame, not as death -
+                # the next poll re-reads the record.
+                dead_streak = 0
+            elif _updater_process_alive(temp_copy):
+                dead_streak = 0
+            else:
+                dead_streak += 1
+                if dead_streak >= APPLY_DEAD_SAMPLES:
+                    return time.monotonic() - start, "updater_died"
+        else:
+            dead_streak = 0
+            if settled_since is None:
+                settled_since = time.monotonic()
+            elif time.monotonic() - settled_since >= APPLY_SETTLE_HOLD_S:
+                return time.monotonic() - start, "settled"
+        time.sleep(APPLY_SETTLE_POLL_S)
+    return time.monotonic() - start, "deadline"
+
+
+# A boot that arrives while an updater is mid-apply can, when the updater
+# finishes first, end up running the OLD image over the NEW tree (this
+# process started from the pre-swap directory). Handing off means the boot
+# exits and lets the updated exe run instead - never a relaunch of the
+# updater, never a re-offer of the record. The verdict is deliberately
+# narrow; on any doubt it answers "plain boot", which is always safe:
+# - the settle must say the updater finished (or died after finishing):
+#   "deadline" means it may still hold renames in flight;
+# - the live exe's version resource must equal the record's target - a
+#   died-mid-swap updater leaves the OLD exe in place, and an old image over
+#   an old tree just boots;
+# - the running process itself must NOT already be that version (a user who
+#   launched the new exe manually needs no handoff);
+# - the Data repair must have reported no error - a boot that owes the user
+#   a danger notice must not vanish into a spawn.
+_HANDOFF_SETTLE_REASONS = ("settled", "updater_died")
+# The live exe's version read is retried briefly: right after the swap the
+# new image can still be settling (antivirus scan, lazy close of the old
+# image's section), and one None would silently downgrade a good handoff to
+# a plain boot.
+HANDOFF_READ_ATTEMPTS = 4
+HANDOFF_READ_RETRY_S = 0.25
+
+
+def _read_live_version_with_retry(exe_path: Path) -> Optional[str]:
+    """The exe's normalized four-part version resource, or None."""
+    for attempt in range(HANDOFF_READ_ATTEMPTS):
+        version = read_file_version(exe_path)
+        if version is not None:
+            return normalize_version(".".join(str(part) for part in version))
+        if attempt < HANDOFF_READ_ATTEMPTS - 1:
+            time.sleep(HANDOFF_READ_RETRY_S)
+    return None
+
+
+def _handoff_verdict(app_dir: Path, settle_reason: str,
+                     target_version: Optional[str],
+                     running_version: Optional[str],
+                     data_error: str) -> Tuple[bool, bool]:
+    """Whether this boot is an old image over the freshly swapped tree.
+
+    Returns ``(handoff_required, version_read_failed)``. The version read is
+    the one fallible fact: when it yields nothing after the retries the
+    verdict refuses the handoff and flags it, so the caller can log the
+    downgrade instead of failing silently.
+    """
+    if running_version is None or settle_reason not in _HANDOFF_SETTLE_REASONS:
+        return False, False
+    if data_error or not target_version:
+        return False, False
+    live = _read_live_version_with_retry(app_dir / APP_EXE_NAME)
+    if live is None:
+        return False, True
+    if (live == normalize_version(target_version)
+            and live != normalize_version(running_version)):
+        return True, False
+    return False, False
+
+
+def _record_target_version(record_path: Path) -> Optional[str]:
+    """The staged update's target version, read BEFORE the wait runs.
+
+    The wait can end with the record already gone (the updater consumed it
+    on success), so the target the handoff verdict needs is captured up
+    front.
+    """
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    target = record.get("target_version")
+    return target if isinstance(target, str) and target.strip() else None
+
+
+def heal_interrupted_update(app_dir,
+                            running_version: Optional[str] = None) -> HealResult:
+    """The one boot self-heal of an interrupted portable update, run BEFORE
+    the app pre-creates its Data folder (an ensured empty dir would defeat
+    the restore's rename) and UNDER the single-instance lock: a boot racing
+    a live updater yields to it first (`_wait_for_settle`) instead of
+    repairing under the swap.
+
+    Two exact-path repairs, both idempotent:
+
+    - the user's Data back: a failed swap can leave the store riding inside
+      the backup sibling while the live folder has none. The rename moves
+      the store itself; the backup tree is never deleted and never
+      clobbered — a rename refuses when the destination already exists.
+    - any leftover pending-update record consumed and its exact-named temp
+      updater copy removed best-effort. The updater is never relaunched
+      here: a boot runs no file swap the user has not just asked for, so a
+      stale offer dies instead of re-offering in a loop — the next update
+      check stages a fresh one.
+
+    A layout that lost the whole app folder ("only the .old sibling
+    remains") is not repairable from this process: the updater's
+    unrestored-rollback message names that manual recovery — rename the
+    backup back into place.
+
+    With `running_version` (this process's own version) the heal also rules
+    on the handoff: when the settled wait shows the updater applied the
+    swap WHILE this boot waited, the disk now holds the target version and
+    the running process is older, `HealResult.handoff_required` says this
+    old-image boot should exit and let the updated exe run (main.py does
+    the spawn). A `None` running version keeps the handoff inert.
+    """
+    app_dir = Path(app_dir)
+    if not (app_dir / PORTABLE_MARKER_FILE).is_file():
+        return HealResult()
+    record_path = app_dir / PORTABLE_DATA_DIR_NAME / PENDING_UPDATE_FILE
+    target_version = _record_target_version(record_path)
+    apply_wait_s, apply_settle_reason = _wait_for_settle(record_path)
+    data_restored, data_error = _restore_data_dir(app_dir)
+    record_consumed, temp_cleared = _consume_pending_record(app_dir)
+    handoff_required, version_read_failed = _handoff_verdict(
+        app_dir, apply_settle_reason, target_version, running_version,
+        data_error)
+    return HealResult(data_restored=data_restored, data_error=data_error,
+                      record_consumed=record_consumed, temp_cleared=temp_cleared,
+                      apply_wait_s=apply_wait_s,
+                      apply_settle_reason=apply_settle_reason,
+                      handoff_required=handoff_required,
+                      version_read_failed=version_read_failed)
+
+
+def _restore_data_dir(app_dir: Path) -> Tuple[bool, str]:
+    """Move the backup sibling's Data into the live folder when it is absent."""
+    data_dir = app_dir / PORTABLE_DATA_DIR_NAME
+    if data_dir.is_dir():
+        return False, ""
+    backup_data = update_scratch_dirs(app_dir)[1] / PORTABLE_DATA_DIR_NAME
+    if not backup_data.is_dir():
+        return False, ""
+    try:
+        os.rename(backup_data, data_dir)
+        return True, ""
+    except OSError as e:
+        return False, str(e)
+
+
+def _consume_pending_record(app_dir: Path) -> Tuple[bool, bool]:
+    """Remove a leftover record and the temp updater copy it names.
+
+    The temp path only ever rides under the machine's temp dir (both
+    writers put it there); the seatbelt keeps a corrupted or forged record
+    from naming an arbitrary path for deletion.
+    """
+    record_path = app_dir / PORTABLE_DATA_DIR_NAME / PENDING_UPDATE_FILE
+    if not record_path.is_file():
+        return False, False
+    temp_cleared = _clear_recorded_temp(record_path)
+    try:
+        record_path.unlink()
+        return True, temp_cleared
+    except OSError:
+        return False, temp_cleared
+
+
+def _clear_recorded_temp(record_path: Path) -> bool:
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        # An unreadable record is consumed all the same; without a name the
+        # temp copy waits for the updater's own day-old sweep.
+        return False
+    temp_path = _contained_temp_copy(record)
+    if temp_path is None:
+        return False
+    try:
+        temp_path.unlink()
+        return True
+    except OSError:
+        return False
+
+# --- the update handoff note --------------------------------------------------
+
+# The app notes an intended update in Data just before it quits, and the next
+# boot reads it. The updater reports refusals and failures and says nothing on
+# success, so a swap that worked read exactly like a swap that never happened;
+# only the new build's own boot can prove the target version is what now runs.
+LAST_UPDATE_FILE = "last_update.json"
+
+# How long a note naming a version OTHER than this boot's is trusted: an
+# updater that failed leaves its note behind, and an hour is far past the
+# updater's worst honest run (its liveness cap is 3 minutes, the pid wait 30
+# seconds). Past that, the note is stale and removed silently.
+LAST_UPDATE_STALE_S = 3600.0
+
+
+def record_update_handoff(app_dir, from_version: str, to_version: str) -> None:
+    """Note the intended update for the next boot to confirm.
+
+    Raises OSError so the stager decides the severity: the app-side staging
+    writes this best-effort (a confirmation nobody can report is worth less
+    than refusing a good update).
+    """
+    path = Path(app_dir) / PORTABLE_DATA_DIR_NAME / LAST_UPDATE_FILE
+    body = {"from": str(from_version), "to": str(to_version), "at": time.time()}
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(body, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def update_handoff_path(app_dir) -> Path:
+    """The note's exact path (the stager removes it when a refusal follows)."""
+    return Path(app_dir) / PORTABLE_DATA_DIR_NAME / LAST_UPDATE_FILE
+
+
+def take_update_announcement(app_dir, running_version: str,
+                             now: Optional[float] = None) -> Optional[str]:
+    """Consume the handoff note; return the version to announce, or None.
+
+    Announced only when THIS process already runs the target version - that is
+    the proof the swap landed and the app was relaunched from the new tree.
+    Every other verdict removes the file silently: a boot at the source
+    version means the update did not land (the updater's own dialog already
+    said why) and a version that is neither end means the note is stale. The
+    one note kept is a young one still at the source version: the updater may
+    be staging behind this boot, and a boot that outlived it must not consume
+    the confirmation the relaunch is about to earn.
+    """
+    path = update_handoff_path(app_dir)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        # Unreadable, but it WAS read: a torn note can never become usable.
+        _remove_quiet(path)
+        return None
+    if not isinstance(body, dict):
+        _remove_quiet(path)
+        return None
+    stated = body.get("to")
+    target = normalize_version(stated)
+    running = normalize_version(running_version)
+    source = normalize_version(body.get("from"))
+    if target is not None and running is not None and target == running:
+        _remove_quiet(path)
+        return str(stated) if stated is not None else target
+    if source is not None and running is not None and source == running:
+        try:
+            age = (now if now is not None else time.time()) - float(body.get("at"))
+        except (TypeError, ValueError):
+            age = LAST_UPDATE_STALE_S + 1.0
+        if 0.0 <= age < LAST_UPDATE_STALE_S:
+            return None
+    _remove_quiet(path)
+    return None
+
+
+def _remove_quiet(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        # A note left behind is consumed by a later boot or overwritten by the
+        # next handoff; it never changes a verdict.
+        _log.debug("could not remove %s", path)
+
+
+# --- the superseded backup ----------------------------------------------------
+
+def clean_superseded_backup(app_dir, running_version: str) -> bool:
+    """Delete the retired tree(s) a completed update left beside the app.
+
+    The backup is a complete runnable copy (~115 MB of program files; its Data
+    rides the live folder), and a stray one is not merely clutter: the
+    updater treats any `.old` as "a previous run failed harder than it
+    recovered" and refuses the next update. One successful boot is the whole
+    rollback window, so after it the backup goes.
+
+    Deliberately narrow - the marker is re-checked (a dev checkout or an
+    installed copy can never delete into), a pending record means a swap is in
+    flight, and a backup whose exe reports THIS version is the live tree's own
+    duplicate and is left alone. The `.old` chain is walked because running a
+    backup by hand produces `.old.old`.
+    """
+    app_dir = Path(app_dir)
+    if not (app_dir / PORTABLE_MARKER_FILE).is_file():
+        return False
+    if (app_dir / PORTABLE_DATA_DIR_NAME / PENDING_UPDATE_FILE).is_file():
+        return False
+    running = normalize_version(running_version)
+    removed = False
+    for backup in _backup_chain(app_dir):
+        version = read_file_version(backup / APP_EXE_NAME)
+        normalized = (normalize_version(".".join(str(part) for part in version))
+                      if version is not None else None)
+        if running is not None and normalized == running:
+            continue
+        if _rmtree_quiet(backup):
+            removed = True
+    return removed
+
+
+def _backup_chain(app_dir: Path) -> List[Path]:
+    """Every `.old` sibling of this folder, shallowest first."""
+    parent, name = app_dir.parent, app_dir.name
+    chain: List[Path] = []
+    suffix = BACKUP_SUFFIX
+    while len(chain) < 8:
+        candidate = parent / f"{name}{suffix}"
+        if not candidate.is_dir():
+            break
+        chain.append(candidate)
+        suffix += BACKUP_SUFFIX
+    return chain
+
+
+def _rmtree_quiet(path: Path) -> bool:
+    """Remove a tree, tolerating the bundle's read-only files (the manifest)."""
+
+    def force(func, target, _exc):
+        try:
+            os.chmod(target, stat.S_IWRITE)
+            func(target)
+        except OSError:
+            pass
+
+    try:
+        shutil.rmtree(path, onexc=force)
+        return True
+    except OSError:
+        return False
+
+
+# --- launching the app exe ----------------------------------------------------
+
+# The PyInstaller 6.x bootloader reads PYINSTALLER_RESET_ENVIRONMENT (=1, then
+# unsets it) and passes its state on via _PYI_* inheritance vars - confirmed
+# against the v6.22.3 bootloader source. A stale _MEIPASS2 (v3-era) is kept on
+# the strip list defensively. Without this, a relaunched app would read the
+# UPDATER's extract directory as its _MEIPASS and resolve assets from temp.
+# The recipe lives here because two launchers share it: the updater's
+# relaunch (updater_main._launch) and the boot handoff (relaunch_app).
+_STRIP_ENV_PREFIXES = ("_PYI_", "_MEI")
+_RESET_ENVIRONMENT_VAR = "PYINSTALLER_RESET_ENVIRONMENT"
+
+
+def sanitized_launch_env() -> dict:
+    """This process's env without the PyInstaller inheritance vars."""
+    env = {key: value for key, value in os.environ.items()
+           if not any(key.startswith(prefix) for prefix in _STRIP_ENV_PREFIXES)}
+    env[_RESET_ENVIRONMENT_VAR] = "1"
+    return env
+
+
+# The app exe a launcher starts must outlive its launcher and must not hold
+# its console (a windowed tray app has none) or its process group -
+# detachment is exactly what both flags are for (core/portable_update launches
+# the updater copy with the same pair).
+_LAUNCH_CREATIONFLAGS = (subprocess.DETACHED_PROCESS
+                         | subprocess.CREATE_NEW_PROCESS_GROUP)
+
+
+def relaunch_app(app_dir) -> subprocess.Popen:
+    """Start the app exe in `app_dir`, detached and env-sanitized.
+
+    The one process a boot spawns: the handoff's updated tree (main.py
+    spawns it and exits). `app_dir` is passed in by the caller - the heal's
+    argument, which is the pre-swap location the boot was launched from,
+    not the running image's own path.
+    """
+    app_dir = Path(app_dir)
+    return subprocess.Popen([str(app_dir / APP_EXE_NAME)], cwd=str(app_dir),
+                            env=sanitized_launch_env(), close_fds=True,
+                            creationflags=_LAUNCH_CREATIONFLAGS)
+
+
+def sha256_file(path: os.PathLike) -> Optional[str]:
+    """Lowercase hex sha256 of a file's bytes, or None on any read failure.
+
+    The update zip's digest rides the release payload and the staged-update
+    record; the updater re-verifies the file on disk against the record
+    before trusting it with a swap.
+    """
+    hasher = hashlib.sha256()
+    try:
+        with open(os.fspath(path), 'rb') as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b''):
+                hasher.update(chunk)
+    except OSError:
+        return None
+    return hasher.hexdigest()
+
+
+# --- updater runtime guard ---------------------------------------------------
+
+# The updater exe links nothing but the standard library: these names in
+# sys.modules mean the app's Qt side (or the app itself) leaked into its
+# process, and the run must fail loudly instead of silently depending on
+# whatever a full PySide6 build would do.
+BANNED_RUNTIME_MODULES = ("PySide6", "shiboken6", "PyQt6", "config", "themes")
+
+
+def banned_runtime_modules(loaded: Optional[dict] = None) -> List[str]:
+    """The banned names currently imported (caller passes sys.modules)."""
+    if loaded is None:
+        import sys
+        loaded = sys.modules
+    return [name for name in BANNED_RUNTIME_MODULES if name in loaded]
