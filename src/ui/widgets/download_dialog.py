@@ -101,15 +101,40 @@ class DownloadProgressBar(QProgressBar):
 
     # --- painting ---------------------------------------------------------------
 
-    def _fill_rect(self, track, left, width):
-        """One fill, both states: a stadium once it is narrower than tall.
+    def _fill_path(self, track, left, width, *, anchored_left=False,
+                   anchored_right=False):
+        """The fill shape: rounded where it is free, squared where it is not.
 
-        The radius is the whole track height once the fill is that wide, so a
-        one-percent sliver is a dot rather than a rounded box; the groove clip
-        trims the end that meets the bar's own rounded edge.
+        A stadium drawn at the groove's edge rounded off a few pixels early,
+        leaving a crescent of empty groove above and below the fill's own edge
+        - the sliver visible at the right end of every determinate fill. So an
+        end that stands ON the groove's edge is extended past the track and
+        squared, leaving the groove clip to round it; the free end keeps the
+        pill radius, which is what turns one percent into a dot. A fill that
+        covers the whole track is the track.
         """
+        if anchored_left and anchored_right:
+            path = QPainterPath()
+            path.addRect(track)
+            return path
         radius = min(track.height() / 2, width / 2)
-        return QRectF(left, track.top(), width, track.height()), radius
+        start, end = left, left + width
+        if anchored_left:
+            start -= radius
+        if anchored_right:
+            end += radius
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(start, track.top(), end - start,
+                                   track.height()),
+                            radius, radius)
+        return path
+
+    def _draw_fill(self, painter, track, left, width, *, anchored_left,
+                   anchored_right):
+        """Paint one fill through ``_fill_path`` (the brush is already set)."""
+        painter.drawPath(self._fill_path(track, left, width,
+                                        anchored_left=anchored_left,
+                                        anchored_right=anchored_right))
 
     def paintEvent(self, event):
         palette = APP_CONFIG.get_current_palette()
@@ -143,8 +168,10 @@ class DownloadProgressBar(QProgressBar):
                 width = max(track.height(), track.width() * self.BUSY_FRACTION)
                 travel = track.width() + width
                 left = track.right() - self._busy_phase * travel
-                rect, radius = self._fill_rect(track, left, width)
-                painter.drawRoundedRect(rect, radius, radius)
+                self._draw_fill(
+                    painter, track, left, width,
+                    anchored_left=left <= track.left(),
+                    anchored_right=left + width >= track.right())
             else:
                 value = max(0, min(self.maximum(), self.value()))
                 fraction = value / self.maximum()
@@ -153,8 +180,9 @@ class DownloadProgressBar(QProgressBar):
                     # so the first percent is a round dot, never a sliver.
                     width = max(track.height(), track.width() * fraction)
                     left = track.right() - width
-                    rect, radius = self._fill_rect(track, left, width)
-                    painter.drawRoundedRect(rect, radius, radius)
+                    self._draw_fill(painter, track, left, width,
+                                    anchored_left=fraction >= 1.0,
+                                    anchored_right=True)
                     split = left
             painter.setClipping(False)
 

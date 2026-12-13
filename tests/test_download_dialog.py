@@ -241,6 +241,55 @@ def test_the_fill_spans_the_bar_and_rounds_at_every_percentage(qtbot):
     assert box.right() >= image.width() - 3
 
 
+def _is_colour(pixel, colour: QColor, tolerance: int = 12) -> bool:
+    return (abs(pixel.red() - colour.red()) <= tolerance
+            and abs(pixel.green() - colour.green()) <= tolerance
+            and abs(pixel.blue() - colour.blue()) <= tolerance)
+
+
+def _column_span(image, x, colour: QColor) -> int:
+    """The accent pixels in one column, as a contiguous height estimate."""
+    ys = [y for y in range(image.height())
+          if _is_colour(image.pixelColor(x, y), colour)]
+    return max(ys) - min(ys) + 1 if ys else 0
+
+
+def test_the_fill_meets_the_groove_edge_without_a_crescent(qtbot):
+    """The anchored end of the determinate fill reaches the groove's own edge.
+
+    The fill used to be a stadium at both ends, so its right end rounded off
+    roughly five pixels early and left a crescent of empty groove above and
+    below - the sliver a download showed at the right edge of every
+    percentage. The anchored end is now squared, extended past the track and
+    clipped by the groove, so only the groove's own corner rounding remains."""
+    dialog = DownloadUpdateDialog("1.4.0")
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.processEvents()
+    bar = dialog.progress
+    accent = QColor(APP_CONFIG.get_current_palette()["ACCENT_COLOR"])
+    inner_height = bar.height() - 2
+
+    dialog.set_progress(50, 100)
+    QApplication.processEvents()
+    image = bar.grab().toImage()
+    scale = image.devicePixelRatio()
+    box = _accent_box(image, accent)
+    assert box is not None
+    assert box.right() >= image.width() - round(3 * scale)
+    # A stadium here left ~18% of the inner height in its last column; the
+    # groove clip leaves over half of it.
+    assert _column_span(image, box.right(), accent) / scale >= 0.4 * inner_height
+
+    # A whole track is the track: both ends ride the groove's clip.
+    dialog.set_progress(100, 100)
+    QApplication.processEvents()
+    full = bar.grab().toImage()
+    full_box = _accent_box(full, accent)
+    assert _column_span(full, full_box.right(), accent) / scale >= 0.4 * inner_height
+    assert _column_span(full, full_box.left(), accent) / scale >= 0.4 * inner_height
+
+
 def test_the_busy_bar_is_the_same_pill_and_never_a_square(qtbot):
     """The second before the first byte lands.
 
