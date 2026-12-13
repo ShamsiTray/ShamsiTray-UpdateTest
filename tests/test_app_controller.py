@@ -2243,6 +2243,23 @@ def test_toggle_always_on_top_applies_and_persists(tray):
     assert tray.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, None, type=bool) is True
 
 
+def test_a_hidden_popup_re_pins_its_own_window_record(tray):
+    """The band is recorded on the widget, not only on the native window.
+
+    A hidden popup can still own the handle its last show created, and that
+    handle keeps the bit its last show had - so reading it back let an
+    unpin-then-pin cycle end with the widget's own record unpinned, the stale
+    state the next show and every later reader would have acted on.
+    """
+    calendar = tray.calendar_widget
+    calendar.winId()  # the handle exists while the popup stays hidden
+    tray._toggle_always_on_top(False)
+    tray._toggle_always_on_top(True)
+
+    assert not calendar.isVisible()
+    assert calendar.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+
+
 def test_saved_unpinned_preference_applies_on_boot(user_data, qtbot, fake_startup_registry):
     from utils.json_settings import JsonSettings
 

@@ -163,10 +163,13 @@ class BaseFramelessWindow(HoverDriverMixin, FramelessDragMixin, QWidget):
         self._always_on_top = enabled
         handle = self.windowHandle()
         flags = self.windowFlags()
-        if handle is not None:
+        if handle is not None and self.isVisible():
             # Qt only re-applies the widget's flag record when the native window
-            # is created, so a previous live move leaves it stale: the band bit
-            # is read back off the handle that actually carries it.
+            # is created, so a previous live move leaves it stale: a visible
+            # window's band bit is read back off the handle that carries it.
+            # A hidden one has no live band to read - Qt re-applies the record
+            # at the next show - and its handle still carries whatever the last
+            # show had, which would make the record the truthful of the two.
             flags = ((flags & ~Qt.WindowType.WindowStaysOnTopHint)
                      | (handle.flags() & Qt.WindowType.WindowStaysOnTopHint))
         if enabled:
