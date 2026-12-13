@@ -17,9 +17,14 @@ def _tab_to(window, target, qtbot):
         QTest.keyClick(target, Qt.Key.Key_Tab)
         qtbot.wait(1)
     for _ in range(80):
+        modal = QApplication.activeModalWidget()
         if (QApplication.platformName() == "offscreen"
                 and QApplication.activeWindow() is None
-                and QApplication.activeModalWidget() is None and window.isVisible()):
+                and modal in (None, window.window())
+                and window.isVisible()):
+            # A modal dialog that is itself the surface under test can show
+            # without taking the active window on a loaded machine; the walk
+            # must be able to seat it, or Tab orders nothing at all.
             QApplication.setActiveWindow(window.window())
         QTest.keyClick(window.focusWidget() or window, Qt.Key.Key_Tab)
         qtbot.wait(1)
