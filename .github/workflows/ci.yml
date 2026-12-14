@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    # The gates live in the reusable build workflow, so a pull request and a
+    # release run the same checks, in the same order, on the same runner - one
+    # definition, no drift. CI stops after them (package: false): freezing the
+    # app and compiling an installer on every PR would spend ten minutes
+    # proving what the release pipeline proves on the tag.
+    uses: ./.github/workflows/windows.yml
+    with:
+      package: false
+    permissions:
+      contents: read

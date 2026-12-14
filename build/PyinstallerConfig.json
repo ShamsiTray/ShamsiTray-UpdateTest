@@ -1,0 +1,101 @@
+{
+ "version": "auto-py-to-exe-configuration_v1",
+ "pyinstallerOptions": [
+  {
+   "optionDest": "noconfirm",
+   "value": true
+  },
+  {
+   "optionDest": "filenames",
+   "value": "run.py"
+  },
+  {
+   "optionDest": "onefile",
+   "value": false
+  },
+  {
+   "optionDest": "console",
+   "value": false
+  },
+  {
+   "optionDest": "icon_file",
+   "value": "assets/images/icons/icon.ico"
+  },
+  {
+   "optionDest": "name",
+   "value": "ShamsiTrayTest"
+  },
+  {
+   "optionDest": "contents_directory",
+   "value": "."
+  },
+  {
+   "optionDest": "clean_build",
+   "value": true
+  },
+  {
+   "optionDest": "strip",
+   "value": false
+  },
+  {
+   "optionDest": "noupx",
+   "value": false
+  },
+  {
+   "optionDest": "disable_windowed_traceback",
+   "value": false
+  },
+  {
+   "optionDest": "version_file",
+   "value": "build/details.txt"
+  },
+  {
+   "optionDest": "uac_admin",
+   "value": false
+  },
+  {
+   "optionDest": "uac_uiaccess",
+   "value": false
+  },
+  {
+   "optionDest": "argv_emulation",
+   "value": false
+  },
+  {
+   "optionDest": "bootloader_ignore_signals",
+   "value": false
+  },
+  {
+   "optionDest": "datas",
+   "value": "assets/fonts;assets/fonts/"
+  },
+  {
+   "optionDest": "datas",
+   "value": "assets/data/holidays.json;assets/data/"
+  },
+  {
+   "optionDest": "datas",
+   "value": "assets/images/icons/icon.ico;assets/images/icons/"
+  },
+  {
+   "optionDest": "datas",
+   "value": "assets/images/welcome.gif;assets/images/"
+  },
+  {
+   "optionDest": "pathex",
+   "value": "src"
+  },
+  {
+   "optionDest": "excludes",
+   "value": "greenlet"
+  },
+  {
+   "optionDest": "excludes",
+   "value": "PyQt6"
+  }
+ ],
+ "nonPyinstallerOptions": {
+  "increaseRecursionLimit": true,
+  "manualArguments": ""
+ }
+}
