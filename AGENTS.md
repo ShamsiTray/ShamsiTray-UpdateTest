@@ -278,7 +278,12 @@ The following recent behavior supersedes older details in the component notes be
   bottom edge. The hold lasts five seconds and ignores hover; an active Undo
   press pauses the deadline until release or cancellation so a click can
   finish. Windows' disabled client-area animations keep the line static. The
-  shared owner is `ui/widgets/snooze_progress.py`.
+  line is measured off a monotonic deadline, never the hold timer's own
+  coarse `remainingTime()` (which reads early and stepwise), and a 16 ms
+  precise frame timer repaints only the line's band so the rest of the
+  translucent card stays still; a resume rebases the deadline from what was
+  left, so a paused line continues where it stopped. The shared owner is
+  `ui/widgets/snooze_progress.py`.
 - Theme changes restyle an existing reminder card even while it is hidden,
   so its next appearance uses the newly applied palette.
 - A special today cell uses its exact event or holiday palette ink on a

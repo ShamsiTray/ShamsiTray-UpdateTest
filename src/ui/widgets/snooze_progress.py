@@ -1,13 +1,25 @@
 """The snooze confirmation's elapsed-time line and press-safe hold."""
 import ctypes
 import sys
+import time
 
-from PySide6.QtCore import QEvent, QPointF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPointF, QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
 from config import APP_CONFIG
 from utils.ui_helpers import legible_on
+
+
+def _clock() -> float:
+    """The wall clock the line is measured on.
+
+    The hold's ``remainingTime`` is the timer's own coarse answer (a coarse
+    timer may wake up to 5% early, and the 33 ms frame timer jitters across
+    Windows' ~15.6 ms tick), so a fraction read from it stepped visibly.
+    A monotonic deadline makes the fill linear whatever the frames do.
+    """
+    return time.monotonic()
 
 
 def animations_enabled() -> bool:
@@ -34,6 +46,7 @@ class SnoozeProgress(QWidget):
         self.undo_button = undo_button
         self.duration = 0
         self.remaining = 0
+        self._deadline = 0.0
         self.active = False
         self.paused = False
         self.animate = True
@@ -43,8 +56,11 @@ class SnoozeProgress(QWidget):
         self.hide()
         host.installEventFilter(self)
         self._frames = QTimer(self)
-        self._frames.setInterval(33)
-        self._frames.timeout.connect(self.update)
+        # 16 ms on a precise timer keeps a 5 s line at its own pace; painting
+        # only the line's band keeps the rest of the translucent card still.
+        self._frames.setTimerType(Qt.TimerType.PreciseTimer)
+        self._frames.setInterval(16)
+        self._frames.timeout.connect(self._tick)
         hold.timeout.connect(self.finish)
         if undo_button is not None:
             undo_button.pressed.connect(self._pause)
@@ -54,6 +70,7 @@ class SnoozeProgress(QWidget):
     def start(self, duration: int) -> None:
         self.duration = max(1, duration)
         self.remaining = self.duration
+        self._deadline = _clock() + self.duration / 1000.0
         self.active = True
         self.paused = False
         self.animate = animations_enabled()
@@ -63,7 +80,7 @@ class SnoozeProgress(QWidget):
         self.hold.start(self.duration)
         if self.animate:
             self._frames.start()
-        self.update()
+        self.update(self._line_band())
 
     def finish(self) -> None:
         self.active = False
@@ -78,19 +95,29 @@ class SnoozeProgress(QWidget):
     def _pause(self) -> None:
         if not self.active or self.paused:
             return
-        self.remaining = max(1, self.hold.remainingTime())
+        self.remaining = max(1, round((self._deadline - _clock()) * 1000))
         self.hold.stop()
         self.paused = True
         self._frames.stop()
-        self.update()
+        self.update(self._line_band())
 
     def _resume(self) -> None:
         if not self.active or not self.paused:
             return
         self.paused = False
+        self._deadline = _clock() + self.remaining / 1000.0
         self.hold.start(self.remaining)
         if self.animate:
             self._frames.start()
+
+    def _tick(self) -> None:
+        if self.active:
+            self.update(self._line_band())
+
+    def _line_band(self) -> QRect:
+        """The strip the line paints in, so a frame never repaints the card."""
+        y = self.height() - (4.0 if self.inline else 1.5)
+        return QRect(0, max(0, int(y) - 2), self.width(), 5)
 
     def eventFilter(self, watched, event):
         if watched is self.host:
@@ -104,8 +131,12 @@ class SnoozeProgress(QWidget):
     def fraction(self) -> float:
         if not self.animate:
             return 1.0
-        remaining = self.remaining if self.paused else self.hold.remainingTime()
-        return max(0.0, min(1.0, 1 - max(0, remaining) / self.duration))
+        if self.paused:
+            remaining = float(self.remaining)
+        else:
+            remaining = max(0.0, (self._deadline - _clock()) * 1000)
+        remaining = min(float(self.duration), remaining)
+        return max(0.0, min(1.0, 1 - remaining / self.duration))
 
     def paintEvent(self, event):
         if not self.active:

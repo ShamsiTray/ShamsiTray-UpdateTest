@@ -118,6 +118,39 @@ def test_reduced_motion_keeps_a_static_indicator(qtbot, monkeypatch, cursor_away
     assert not hold.isActive() and not progress.active
 
 
+def test_the_line_follows_the_wall_clock_not_the_frame_ticks(
+        qtbot, cursor_away, animated, monkeypatch):
+    """The fill is linear on a monotonic deadline.
+
+    Reading the hold's coarse ``remainingTime`` stepped the line: Windows'
+    timer tick and the frame cadence do not divide the hold evenly, so the
+    motion stalled and jumped instead of walking.
+    """
+    clock = [1000.0]
+    monkeypatch.setattr(snooze_progress, "_clock", lambda: clock[0])
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.resize(300, 70)
+    host.show()
+    hold = QTimer(host)
+    hold.setSingleShot(True)
+    progress = SnoozeProgress(host, hold, inline=True)
+    progress.start(1000)
+
+    clock[0] += 0.25
+    assert progress.fraction() == pytest.approx(0.25, abs=0.01)
+    clock[0] += 0.5
+    assert progress.fraction() == pytest.approx(0.75, abs=0.01)
+
+    progress._pause()
+    clock[0] += 0.1
+    assert progress.fraction() == pytest.approx(0.75, abs=0.01)
+    progress._resume()
+    clock[0] += 0.125
+    assert progress.fraction() == pytest.approx(0.875, abs=0.01)
+    progress.stop()
+
+
 def test_progress_overlay_does_not_intercept_mouse(qtbot):
     host = QWidget()
     qtbot.addWidget(host)
