@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.19",
-  "notes": "## What's Changed\n\n### New\n\n- **Static update feed** (به‌روزرسانی): a check now reads this release's own `update.json` before it ever asks GitHub's releases API, so an answer costs a plain file read instead of one of the sixty requests an hour that a whole carrier's shared address can exhaust. The API stays as the fallback when the feed cannot answer.\n- **Download size on the offer**: the button says what the file costs («دانلود (۲۹.۲ مگابایت)») before anything is fetched.\n- **Version in the manual**: the Help window's footer names the running version («نسخه ۱.۴.۱۹»), so an update can be confirmed without opening anything else.\n\n### Fixed\n\n- The update offer's detail box is centred on the card's own axis, at every release-notes length.\n- The portable bundle's updater is a bare helper with no application icon, and it carries the release's version stamp.\n\n### SHA256\n\n```text\nc9fe24e83cabe4a54f4ac040f5d8e91e4b7948b537f9b020b27d0743f1a33af8  ShamsiTraySetup-1.4.19.exe\nff33108b1d90f7e8579e1863a486ce3801f81a3668255beac8a0105c461afff0  ShamsiTrayPortable-1.4.19.zip\n```\n\n### Updating\n\n- **Installed copy**: download `ShamsiTraySetup-*.exe` below and run it, or let the app's own update check do it.\n- **Portable copy**: replace the folder with the extracted `ShamsiTrayPortable-*.zip`, or let its update check swap the tree.\n",
+  "tag": "v1.4.20",
+  "notes": "**Full Changelog**: https://github.com/ShamsiTray/ShamsiTray-UpdateTest/compare/v1.4.19...v1.4.20\n\n### SHA256\n\n```text\n926826404029039f4bd4baad1e70d3ad64682ca66f93b7e53f8664c2a1eda4cf  ShamsiTraySetup-1.4.20.exe\nf8ef92c707de679f21d1b041b5548009107e4e7ae3758b4fa41d69027bf5f873  ShamsiTrayPortable-1.4.20.zip\n```\n\n### Updating\n\n- **Installed copy**: download `ShamsiTraySetup-*.exe` below and run it, or let the app's own update check do it.\n- **Portable copy**: replace the folder with the extracted `ShamsiTrayPortable-*.zip`, or let its update check swap the tree.\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.19.zip",
-      "size": 51964740,
-      "sha256": "ff33108b1d90f7e8579e1863a486ce3801f81a3668255beac8a0105c461afff0"
+      "name": "ShamsiTrayPortable-1.4.20.zip",
+      "size": 51965568,
+      "sha256": "f8ef92c707de679f21d1b041b5548009107e4e7ae3758b4fa41d69027bf5f873"
     },
     {
-      "name": "ShamsiTraySetup-1.4.19.exe",
-      "size": 30640075,
-      "sha256": "c9fe24e83cabe4a54f4ac040f5d8e91e4b7948b537f9b020b27d0743f1a33af8"
+      "name": "ShamsiTraySetup-1.4.20.exe",
+      "size": 30645483,
+      "sha256": "926826404029039f4bd4baad1e70d3ad64682ca66f93b7e53f8664c2a1eda4cf"
     }
   ]
 }
