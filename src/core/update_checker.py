@@ -1195,6 +1195,9 @@ class UpdateChecker(QObject):
                 self._fall_back_to_the_api(reason)
                 return
             self._remember_feed_answer(reply, payload)
+            logger.info("The update feed answered the check (%s); the releases "
+                        "API was not asked.",
+                        APP_CONFIG.APP_UPDATE_FEED_URL)
             self._drop_spent_pause()
             self._apply_release_payload(payload)
         except Exception as e:
@@ -1279,6 +1282,8 @@ class UpdateChecker(QObject):
                     # no body, so the stored pair is what lets the next session
                     # re-emit this offer without spending a request.
                     self._cache.save_answer(etag, payload, RELEASE_SOURCE_API)
+                logger.info("The releases API answered the check (%s).",
+                            APP_CONFIG.APP_RELEASES_API_URL)
             if self._cache is not None:
                 # Any answer - 304 included - means GitHub is accepting again.
                 self._cache.clear_pause()

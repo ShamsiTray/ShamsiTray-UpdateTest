@@ -4,6 +4,7 @@ download, sha256 verification, cancel, truncated transfers, error paths).
 """
 import hashlib
 import json
+import logging
 import threading
 import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1646,6 +1647,50 @@ def test_the_feed_answers_the_round_without_touching_the_api(
     assert size == 30644236
     assert notes == "# Changes\n- one thing"
     assert got["rounds"] == [(APP_STATE_UPDATE_FOUND, HOLIDAYS_STATE_UPDATED)]
+
+
+def test_each_app_answer_names_its_source_in_the_log(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """The log answers "did this check use the feed?" - the feed's success
+    line says the API was not asked, and a fallback names the API."""
+    handler, base = http_server
+    handler.routes["/feed"] = (200, {}, _feed_payload())
+    handler.routes["/api"] = (200, {}, _release_payload())
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(0))
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+
+    records = []
+    capture = logging.Handler()
+    capture.emit = lambda record: records.append(record)
+    log = logging.getLogger("core.update_checker")
+    old_level = log.level
+    log.addHandler(capture)
+    log.setLevel(logging.INFO)
+    try:
+        got = _collect(checker)
+        checker.check()
+        qtbot.waitUntil(lambda: len(got["rounds"]) == 1, timeout=10000)
+
+        # The feed disappears: the round must fall back and say so.
+        del handler.routes["/feed"]
+        checker.check()
+        qtbot.waitUntil(lambda: len(got["rounds"]) == 2, timeout=10000)
+    finally:
+        log.removeHandler(capture)
+        log.setLevel(old_level)
+
+    messages = [record.getMessage() for record in records]
+    assert any("update feed answered" in m for m in messages)
+    # The line names the URL it asked, so a log alone answers which source
+    # served the check without cross-referencing the settings file.
+    assert any(f"{base}/feed" in m and "update feed answered" in m
+               for m in messages)
+    assert any("releases API answered" in m and f"{base}/api" in m
+               for m in messages)
+    assert any("Update feed unusable" in m for m in messages)
+    assert handler.hits["/api"] == 1
 
 
 def test_a_missing_feed_falls_back_to_the_releases_api(
