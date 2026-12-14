@@ -38,6 +38,17 @@ from utils.json_settings import JsonSettings
 # root, so the "outside the temp dir" fixture below needs it pointed away.
 pytestmark = pytest.mark.usefixtures("isolated_local_temp")
 
+
+def _download_url(tag: str, name: str) -> str:
+    """The asset URL the client derives for a release.
+
+    Spelled through the configured slug rather than a literal one: the path
+    shape is what these tests pin, and a derived build points at another
+    repository (the update-test rehearsal rewrites the slug and nothing else).
+    """
+    return (f"https://github.com/{APP_CONFIG.UPDATE_REPO_SLUG}"
+            f"/releases/download/{tag}/{name}")
+
 # --- pure helpers (kept from the original suite) ------------------------------
 
 
@@ -409,18 +420,16 @@ def _release_payload(tag="v99.0.0", asset=True, prerelease=None, zip_asset=False
             "name": f"ShamsiTraySetup-{tag.lstrip('v')}.exe",
             # Offers from other hosts/schemes are refused at the offer boundary,
             # so the stub payload has to carry a pinned-safe URL.
-            "browser_download_url": (
-                "https://github.com/ShamsiTray/ShamsiTray/releases/download/"
-                f"{tag}/ShamsiTraySetup-{tag.lstrip('v')}.exe"),
+            "browser_download_url": _download_url(
+                tag, f"ShamsiTraySetup-{tag.lstrip('v')}.exe"),
             "digest": "sha256:" + "ab" * 32,
             "size": size,
         })
     if zip_asset:
         payload["assets"].append({
             "name": f"ShamsiTrayPortable-{tag.lstrip('v')}.zip",
-            "browser_download_url": (
-                "https://github.com/ShamsiTray/ShamsiTray/releases/download/"
-                f"{tag}/ShamsiTrayPortable-{tag.lstrip('v')}.zip"),
+            "browser_download_url": _download_url(
+                tag, f"ShamsiTrayPortable-{tag.lstrip('v')}.zip"),
             "digest": "sha256:" + "cd" * 32,
             "size": 51925549,
         })
@@ -500,8 +509,7 @@ def test_check_reports_app_update_and_holiday_update(http_server, checker, qtbot
     version, url, sha, notes, size = got["app"][0]
     assert version == "99.0.0"
     assert size == 30644236
-    assert url == ("https://github.com/ShamsiTray/ShamsiTray/releases/download/"
-                   "v99.0.0/ShamsiTraySetup-99.0.0.exe")
+    assert url == _download_url("v99.0.0", "ShamsiTraySetup-99.0.0.exe")
     assert sha == "ab" * 32
     assert notes == ""  # this payload carries no release body
     assert got["holidays"] == 1
@@ -1633,8 +1641,7 @@ def test_the_feed_answers_the_round_without_touching_the_api(
     version, url, sha, notes, size = got["app"][0]
     assert version == "99.0.0"
     # The URL is a function of the tag and the file name, never a stored field.
-    assert url == ("https://github.com/ShamsiTray/ShamsiTray/releases/download/"
-                   "v99.0.0/ShamsiTraySetup-99.0.0.exe")
+    assert url == _download_url("v99.0.0", "ShamsiTraySetup-99.0.0.exe")
     assert sha == "ab" * 32
     assert size == 30644236
     assert notes == "# Changes\n- one thing"
@@ -1797,7 +1804,7 @@ def test_parse_release_feed_normalizes_into_the_api_shape():
         }],
     }
     assert payload["assets"][0]["browser_download_url"].startswith(
-        "https://github.com/ShamsiTray/ShamsiTray/releases/download/v1.5.0/")
+        _download_url("v1.5.0", ""))
 
 
 def test_parse_release_feed_tolerates_a_bom():
