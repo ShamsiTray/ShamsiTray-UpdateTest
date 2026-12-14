@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.20",
-  "notes": "**Full Changelog**: https://github.com/ShamsiTray/ShamsiTray-UpdateTest/compare/v1.4.19...v1.4.20\n\n### SHA256\n\n```text\n926826404029039f4bd4baad1e70d3ad64682ca66f93b7e53f8664c2a1eda4cf  ShamsiTraySetup-1.4.20.exe\nf8ef92c707de679f21d1b041b5548009107e4e7ae3758b4fa41d69027bf5f873  ShamsiTrayPortable-1.4.20.zip\n```\n\n### Updating\n\n- **Installed copy**: download `ShamsiTraySetup-*.exe` below and run it, or let the app's own update check do it.\n- **Portable copy**: replace the folder with the extracted `ShamsiTrayPortable-*.zip`, or let its update check swap the tree.\r\n",
+  "tag": "v1.4.21",
+  "notes": "**Full Changelog**: https://github.com/ShamsiTray/ShamsiTray-UpdateTest/compare/v1.4.20...v1.4.21\n\n### SHA256\n\n```text\nd550ad2c306313a1127adbfe64a1f158d65b677cef082abe6bfb3be07209efa4  ShamsiTraySetup-1.4.21.exe\n834944a6b5dd9773ba830b8abeb2972c0741a4cb0b3fc8995bfdd3f34a2b7393  ShamsiTrayPortable-1.4.21.zip\n```\n\n### Updating\n\n- **Installed copy**: download `ShamsiTraySetup-*.exe` below and run it, or let the app's own update check do it.\n- **Portable copy**: replace the folder with the extracted `ShamsiTrayPortable-*.zip`, or let its update check swap the tree.\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.20.zip",
-      "size": 51965568,
-      "sha256": "f8ef92c707de679f21d1b041b5548009107e4e7ae3758b4fa41d69027bf5f873"
+      "name": "ShamsiTrayPortable-1.4.21.zip",
+      "size": 51967647,
+      "sha256": "834944a6b5dd9773ba830b8abeb2972c0741a4cb0b3fc8995bfdd3f34a2b7393"
     },
     {
-      "name": "ShamsiTraySetup-1.4.20.exe",
-      "size": 30645483,
-      "sha256": "926826404029039f4bd4baad1e70d3ad64682ca66f93b7e53f8664c2a1eda4cf"
+      "name": "ShamsiTraySetup-1.4.21.exe",
+      "size": 30654865,
+      "sha256": "d550ad2c306313a1127adbfe64a1f158d65b677cef082abe6bfb3be07209efa4"
     }
   ]
 }
