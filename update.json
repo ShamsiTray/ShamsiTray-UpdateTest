@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "tag": "v1.4.15",
+  "notes": "## What's Changed\r\n\r\n### New\r\n- **Event manager** (┘à╪»█î╪▒█î╪¬ ╪▒┘ê█î╪»╪º╪»┘ç╪º): browse all your events in one window with search, month / recurrence / past filters, editing (including changing an event's date), delete with confirmation, and import / export.\r\n- **Recurring events**: events can now be ┬½╪¿╪»┘ê┘å ╪¬┌⌐╪▒╪º╪▒┬╗, ┬½┘à╪º┘ç╪º┘å┘ç┬╗ or ┬½╪│╪º┘ä╪º┘å┘ç┬╗. Auto-delete applies to one-time events only.\r\n- **Multiple events on one day**: a date can hold one event per recurrence type. The day menu now has separate add, edit and delete entries, and if you change an event so it collides with another, you can merge the two.\r\n- **Distance from Today** (┘ü╪º╪╡┘ä┘ç ╪¬╪º ╪º┘à╪▒┘ê╪▓): right-click any day to see how far it is from today (┬½█╢█╣ ╪▒┘ê╪▓ ┘à╪º┘å╪»┘ç┬╗), with a year / month / day breakdown.\r\n- **Copy Date** (┌⌐┘╛█î ╪¬╪º╪▒█î╪«): copy a day's date in six formats (short or long Jalali, short or long Gregorian, or both).\r\n- **Automatic updates**: the app checks daily, or on demand with ┬½╪¿╪▒╪▒╪│█î ╪¿╪▒┘ê╪▓╪▒╪│╪º┘å█î┬╗. Installers are verified (sha256) before they're offered, and downloads show a progress window you can cancel. You can turn the schedule off with ┬½╪¿╪▒╪▒╪│█î ╪«┘ê╪»┌⌐╪º╪▒ ╪¿╪▒┘ê╪▓╪▒╪│╪º┘å█îΓÇî┘ç╪º┬╗.\r\n- **Holiday data updates**: holiday data is now refreshed automatically, so holiday data can now be updated separately from app releases.\r\n- **Holiday viewer** (┘à╪┤╪º┘ç╪»┘ç ╪¬╪╣╪╖█î┘ä╪º╪¬): a read-only list of the year's holidays, grouped by month.\r\n- **Always on top** (╪¬┘é┘ê█î┘à ┘ç┘à█î╪┤┘ç ╪»╪▒ ╪¿╪º┘ä╪º): the calendar can now behave like a normal flyout and close when you click elsewhere. The default is unchanged (pinned).\r\n\r\n### Improve\r\n\r\n- The calendar reopens on the month you were last browsing instead of jumping back to today.\r\n- All messages, confirmations and update prompts use the app's own themed dialogs, and they can be dragged by any empty area. Confirmations for deleting events and ┬½┘ü╪º╪╡┘ä┘ç ╪¬╪º ╪º┘à╪▒┘ê╪▓┬╗ appear inside the calendar instead of in a separate window.\r\n- Tray tooltips are shortened to fit Windows' limit, and the event text is trimmed before the date lines.\r\n- Settings and events are now stored in JSON files (your old settings and events are migrated automatically). Logs are written to `%LOCALAPPDATA%\\ShamsiTray\\logs`.\r\n- Theme now has a ┬½┘ç┘à╪º┘ç┘å┌» ╪¿╪º ╪│█î╪│╪¬┘à┬╗ option that follows Windows' light/dark switch live.\r\n- Out-of-range years in the converter and GoToDate now get a red border and a message that stays visible until the year is valid.\r\n- Replaced Font Awesome Pro with Font Awesome 7 Free.\r\n\r\n### Fixed\r\n\r\n- The app no longer crashes on startup if your events file is corrupt, if an auto-delete event has expired, or if a settings or data file contains invalid text.\r\n- One malformed holiday entry no longer wipes out every holiday for that year, and impossible dates (e.g. 31 Mehr) are ignored.\r\n- Autostart now reflects what Windows actually has registered, so the setting can't claim \"enabled\" when it isn't.\r\n- Launching the app twice at nearly the same time can no longer cause settings problems.\r\n- Left-clicking the tray icon while the event editor is open now closes the whole calendar.\r\n- The calendar opens on the correct monitor (the one with the tray icon) and no longer breaks when no screen is available (e.g. RDP disconnect).\r\n- Dialogs centered over the calendar can no longer end up partly off-screen.\r\n- Stale hover highlights and tooltips no longer linger after menus close.\r\n- A burst of system clock changes no longer causes repeated refreshes and tray flicker.\r\n- Dragging windows no longer drops mid-drag, and the tutorial no longer leaks resources when closed with Alt+F4.\r\n- Fixed several errors in the date converter.\r\n- ┬½╪¿╪▒┘ê ╪¿┘ç ╪¬╪º╪▒█î╪«┬╗ no longer opens while a menu is still open, and month navigation stops at year 1200.",
+  "assets": [
+    {
+      "name": "SHA256SUMS.txt",
+      "size": 191,
+      "sha256": "1b7daf4f29e0315280d3ef0100d7277d4be99d0115814d985a5e189fe942f845"
+    },
+    {
+      "name": "ShamsiTrayPortable-1.4.15.zip",
+      "size": 51925549,
+      "sha256": "c1adb6535a26ce2ceffb545a9751f9ce66a8605f57f58cb158be4734c45bb83d"
+    },
+    {
+      "name": "ShamsiTraySetup-1.4.15.exe",
+      "size": 30644236,
+      "sha256": "32c04461ccbd3355ad8effacaf65a71995750e442c91e858a96d552b2824e92a"
+    }
+  ]
+}
