@@ -1693,6 +1693,29 @@ def test_each_app_answer_names_its_source_in_the_log(
     assert handler.hits["/api"] == 1
 
 
+def test_the_shipped_build_is_feed_only(
+        http_server, checker, qtbot, monkeypatch, user_data):
+    """This rehearsal build must be answered by update.json alone. The rest of
+    this suite runs with the switch off (conftest), because the clone's older
+    tests still exercise the API path - this is the test that pins what the
+    published artifacts actually do."""
+    handler, base = http_server
+    handler.routes["/api"] = (200, {}, _release_payload())
+    handler.routes["/holidays.json"] = (200, {}, _holidays_payload(990001))
+    monkeypatch.setattr(APP_CONFIG, "APP_UPDATE_FEED_URL", f"{base}/feed")
+    monkeypatch.setattr(APP_CONFIG, "APP_RELEASES_API_URL", f"{base}/api")
+    monkeypatch.setenv(HOLIDAYS_URL_ENV, f"{base}/holidays.json")
+    monkeypatch.setattr(APP_CONFIG, "FEED_ONLY_UPDATES", True)
+
+    got = _collect(checker)
+    checker.check()
+    qtbot.waitUntil(lambda: bool(got["concluded"]), timeout=10000)
+
+    assert handler.hits.get("/api", 0) == 0
+    assert got["app"] == []
+    assert got["rounds"][0][0] == APP_STATE_FAILED
+
+
 def test_a_missing_feed_falls_back_to_the_releases_api(
         http_server, checker, qtbot, monkeypatch, user_data):
     """A release published without a feed still has to be found: the feed is an

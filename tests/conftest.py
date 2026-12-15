@@ -31,6 +31,14 @@ _HELD_DIALOGS = []
 
 
 @pytest.fixture(autouse=True)
+def api_updates_enabled(monkeypatch):
+    """This clone's update tests predate the feed-only rehearsal build, so they
+    assume the releases API can answer. The shipped behaviour is pinned by
+    ``test_the_shipped_build_is_feed_only``, which turns the switch back on."""
+    monkeypatch.setattr(APP_CONFIG, "FEED_ONLY_UPDATES", False)
+
+
+@pytest.fixture(autouse=True)
 def restore_active_palette():
     """Put the active palette back the way the test found it.
 

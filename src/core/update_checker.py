@@ -1233,13 +1233,17 @@ class UpdateChecker(QObject):
             self._cache.clear_pause()
 
     def _fall_back_to_the_api(self, reason: str) -> None:
-        """Ask the releases API when the static feed could not answer.
-
-        GitHub's pause governs its API, not the feed, so it is honoured HERE:
-        the round still reports the wait the server named, but only after the
-        feed has had its say. A pause that is still running costs no request
-        and never turns a working feed into a refusal.
-        """
+        """Ask the releases API when the static feed could not answer."""
+        if APP_CONFIG.FEED_ONLY_UPDATES:
+            # Rehearsal build: the feed is the ONLY source, so a feed that
+            # cannot answer is the round's own answer - never a second ask that
+            # would hide the failure behind a working API.
+            logger.warning(
+                "Feed-only build: %s could not answer the check (%s); the "
+                "releases API is disabled here",
+                APP_CONFIG.APP_UPDATE_FEED_URL, reason)
+            self._record_app_failure(FAILURE_SERVER, reason)
+            return
         if self.is_rate_limited():
             self._app_limited = True
             logger.warning(

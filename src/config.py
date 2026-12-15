@@ -238,6 +238,12 @@ class Config:
     # an asset download.
     APP_UPDATE_FEED_URL = (
         f"https://raw.githubusercontent.com/{UPDATE_REPO_SLUG}/main/update.json")
+    # Rehearsal build only: the releases API is never asked, so a check can
+    # only be answered by update.json. Proving the feed carries an update
+    # on its own is the whole point of this pair of builds; upstream has
+    # no such switch.
+    FEED_ONLY_UPDATES = True
+
     # The fallback: what a release published without a feed still answers
     # through, and the only source the 1.4.0-era builds know.
     APP_RELEASES_API_URL = (
