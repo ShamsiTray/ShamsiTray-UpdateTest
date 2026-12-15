@@ -962,3 +962,87 @@ def test_main_hands_off_after_a_real_heal_of_a_swapped_tree(
     assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
     assert not [key for key in env if key.startswith(("_PYI_", "_MEI"))]
     assert not (live_data / portable_common.PENDING_UPDATE_FILE).exists()
+
+
+# --- the version-change notice --------------------------------------------------
+
+def _store_last_run_version(tmp_path, version):
+    path = tmp_path / "appdata" / "settings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY: version}),
+                    encoding="utf-8")
+
+
+def _version_notices(stubbed):
+    return [(args, kwargs) for args, kwargs in stubbed.notifies
+            if len(args) > 2 and "نسخه برنامه اکنون" in args[2]]
+
+
+def test_main_announces_a_version_change_no_update_flow_recorded(
+        stubbed, monkeypatch, tmp_path):
+    """A setup the user ran by hand records no installer target, and a portable
+    tree copied into place leaves no handoff note: the store's own last-run
+    version is the only witness an update landed, and the boot that finds a
+    different one says so - then records the new one."""
+    monkeypatch.setattr(APP_CONFIG, "APP_VERSION", "9.9.9")
+    _store_last_run_version(tmp_path, "1.4.0")
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    notices = _version_notices(stubbed)
+    assert len(notices) == 1
+    args, kwargs = notices[0]
+    assert "۹.۹.۹" in args[2]
+    assert "۱.۴.۰" in kwargs["detail"]
+    assert kwargs.get("danger") is None
+    assert kwargs.get("glyph") == APP_CONFIG.FAS.FA_SQUARE_CHECK_SOLID
+
+    from utils.json_settings import JsonSettings
+
+    assert JsonSettings().value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY) == "9.9.9"
+
+
+def test_main_keeps_quiet_when_the_version_did_not_move(stubbed, tmp_path):
+    """The ordinary second run: the recorded version is this one."""
+    _store_last_run_version(tmp_path, APP_CONFIG.APP_VERSION)
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert _version_notices(stubbed) == []
+
+
+def test_main_first_run_records_the_version_without_announcing(
+        stubbed, tmp_path):
+    """No recorded version is a first run, not an update - the boot stays
+    silent and seeds the key."""
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert _version_notices(stubbed) == []
+
+    from utils.json_settings import JsonSettings
+
+    assert (JsonSettings().value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY)
+            == APP_CONFIG.APP_VERSION)
+
+
+def test_main_does_not_double_announce_a_handoff_proven_update(
+        stubbed, monkeypatch, tmp_path):
+    """The handoff note already says the swap landed, so the generic notice
+    stays out of its way: one update, one sentence."""
+    app_dir = _portable_app_dir(tmp_path)
+    _stub_portable_flavor(monkeypatch, app_dir)
+    (app_dir / portable_common.PORTABLE_DATA_DIR_NAME).mkdir()
+    monkeypatch.setattr(APP_CONFIG, "APP_VERSION", "9.9.9")
+    portable_common.record_update_handoff(app_dir, "1.4.0", "9.9.9")
+    _store_last_run_version(tmp_path, "1.4.0")
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert _version_notices(stubbed) == []
+    assert len([args for args, _kwargs in stubbed.notifies
+                if len(args) > 2 and "بروزرسانی شد" in args[2]]) == 1
+

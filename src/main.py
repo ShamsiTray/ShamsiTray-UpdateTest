@@ -315,10 +315,15 @@ def main():
     # in the ordinary case (no note, no backup) and both run after the tray
     # is up, because a boot that cannot show it owes the user the previous
     # tree they can still run.
+    # What the two app-driven paths below have already announced. Both can only
+    # speak about a swap THEY proved; anything they leave unsaid is the generic
+    # version-change notice's business.
+    announced_version = ""
     if APP_CONFIG.IS_PORTABLE_BUILD and APP_CONFIG.APP_DIR:
         announced = take_update_announcement(APP_CONFIG.APP_DIR,
                                              APP_CONFIG.APP_VERSION)
         if announced:
+            announced_version = announced
             logger.info("portable boot: the update to %s is live.", announced)
             ConfirmDialog.notify(
                 None, "بروزرسانی",
@@ -345,6 +350,26 @@ def main():
             None, "بروزرسانی",
             f"برنامه با موفقیت به نسخه {to_persian_digits(applied_version)} بروزرسانی شد.",
             glyph=APP_CONFIG.FAS.FA_SQUARE_CHECK_SOLID)
+
+    # An update nothing else can prove: a setup the user ran by hand records no
+    # installer target, and a portable tree replaced by hand leaves no handoff
+    # note - the boot that finds a different version from the one this store
+    # last ran is the only witness there is. A first run (no recorded version)
+    # has no "before" and stays silent.
+    last_run_version = str(
+        settings.value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY, "") or "")
+    if not announced_version and not applied_version and last_run_version \
+            and last_run_version != APP_CONFIG.APP_VERSION:
+        logger.info("boot: the app moved from %s to %s outside its own update "
+                    "flow.", last_run_version, APP_CONFIG.APP_VERSION)
+        ConfirmDialog.notify(
+            None, "بروزرسانی",
+            f"نسخه برنامه اکنون {to_persian_digits(APP_CONFIG.APP_VERSION)} است.",
+            detail=f"نسخه قبلی {to_persian_digits(last_run_version)} بود.",
+            glyph=APP_CONFIG.FAS.FA_SQUARE_CHECK_SOLID)
+    if last_run_version != APP_CONFIG.APP_VERSION:
+        settings.setValue(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY,
+                          APP_CONFIG.APP_VERSION)
 
     if not settings.value(APP_CONFIG.TUTORIAL_SHOWN_SETTING_KEY, False, type=bool):
         logger.info("First run detected: Showing tutorial window")

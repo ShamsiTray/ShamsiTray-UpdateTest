@@ -8,6 +8,7 @@ Shared pytest fixtures
   holidays.json, logs) into a temp directory for every test that needs them.
 - Boots a real SystemTrayIcon for controller-level tests.
 """
+import logging
 import os
 import sys
 from pathlib import Path
@@ -153,6 +154,12 @@ def redirect_shared_log_handlers(tmp_path, monkeypatch):
     under this test's tmp sink instead. user_data tests share the same sink
     layout as their family's logs dir, so content assertions keep reading
     APP_CONFIG.LOG_FILE_PATH as they always did.
+
+    A module that configures its logger in its own body (setup_logging at
+    import time) already holds the handlers built before this fixture ran, so
+    the class swap alone would leave those aimed at the developer's real file:
+    they are re-pointed at this test's sink here. Their stream is closed first,
+    because a handler that is already open keeps writing to the old file.
     """
     import utils.logger as logger_module
 
@@ -166,6 +173,13 @@ def redirect_shared_log_handlers(tmp_path, monkeypatch):
 
     monkeypatch.setattr(logger_module, "RotatingFileHandler", redirected_handler)
     monkeypatch.setattr(logger_module, "_shared_handlers", [])
+    for configured in logging.root.manager.loggerDict.values():
+        if not isinstance(configured, logging.Logger):
+            continue
+        for handler in configured.handlers:
+            if isinstance(handler, logging.FileHandler):
+                handler.close()
+                handler.baseFilename = sink
 
 
 @pytest.fixture

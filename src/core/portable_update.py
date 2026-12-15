@@ -20,7 +20,6 @@ the updater's own machinery (verify/swap/rollback, src/updater_main.py) never
 sees a half-staged state. The app quits only after launch was accepted; from
 then on the record and the updater own the rest of the story.
 """
-import logging
 import os
 import shutil
 import stat
@@ -29,8 +28,9 @@ import tempfile
 from pathlib import Path
 
 import portable_common as pc
+from utils.logger import setup_logging
 
-logger = logging.getLogger(__name__)
+logger = setup_logging(__name__)
 
 # ONE deterministic temp name (a fresh random name per attempt would orphan a
 # copy the previous attempt crashed over - nothing sweeps by pattern, the
