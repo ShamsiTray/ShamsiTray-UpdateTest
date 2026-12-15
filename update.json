@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.22",
-  "notes": "## What's Changed\n\n### New\n\n- **Feed-only update checks** (به‌روزرسانی): this build never asks GitHub's releases API. Every check is answered by `update.json` alone, so what you see here is the feed's own answer - and a feed that cannot be read ends the check with its reason instead of hiding behind an API reply.\n- **A version change nothing else records** (نسخه): a setup run by hand left the app moving from one version to another in complete silence. The boot now compares what the settings store last ran with what it is running and says so.\n- **Checks log which source answered** (منبع به‌روزرسانی): the update check's own verdicts - which source replied, why a round failed - reach `shamsitray.log` now, so a support file can answer the question on its own.\n\n### Fixed\n\n- **The uninstaller's icon** (حذف برنامه): `unins000.exe` no longer wears the app's logo, which made it look like a second copy of the app sitting in the install folder. Setup and the uninstaller carry the built-in icons; Apps & Features still shows the app's own icon.\n\n### Testing this pair\n\n- This build is the baseline: install it, run «بررسی بروزرسانی» from the tray menu, and the offer should be v1.4.23 - fetched from the feed with the releases API never contacted. `%LOCALAPPDATA%\\ShamsiTrayTest\\logs\\shamsitray.log` names the URL that answered.\n\n### SHA256\n\n```text\n5533b6bd764cf4976e5defc33db6997d3695fef8c9bbc6fc74b555eb3963f25b  ShamsiTraySetup-1.4.22.exe\nf0b16625c56bf3f0276eb344ace2ff8ef11afd86429cd2b7823fb3f6ce431f4f  ShamsiTrayPortable-1.4.22.zip\n```\n\n### Updating\n\n- **Installed copy**: download `ShamsiTraySetup-*.exe` below and run it, or let the app's own update check do it.\n- **Portable copy**: replace the folder with the extracted `ShamsiTrayPortable-*.zip`, or let its update check swap the tree.\n",
+  "tag": "v1.4.23",
+  "notes": "**Full Changelog**: https://github.com/ShamsiTray/ShamsiTray-UpdateTest/compare/v1.4.22...v1.4.23\n\n### SHA256\n\n```text\n388301d3b5409dd9ba5ae27701da2a4504467138231da28755bf11b3c9783d37  ShamsiTraySetup-1.4.23.exe\n711650cd66fc448a2d9dcca13c6fa0bb3227bbceb20c418aa1454b13f559fc07  ShamsiTrayPortable-1.4.23.zip\n```\n\n### Updating\n\n- **Installed copy**: download `ShamsiTraySetup-*.exe` below and run it, or let the app's own update check do it.\n- **Portable copy**: replace the folder with the extracted `ShamsiTrayPortable-*.zip`, or let its update check swap the tree.\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.22.zip",
-      "size": 51968298,
-      "sha256": "f0b16625c56bf3f0276eb344ace2ff8ef11afd86429cd2b7823fb3f6ce431f4f"
+      "name": "ShamsiTrayPortable-1.4.23.zip",
+      "size": 51967787,
+      "sha256": "711650cd66fc448a2d9dcca13c6fa0bb3227bbceb20c418aa1454b13f559fc07"
     },
     {
-      "name": "ShamsiTraySetup-1.4.22.exe",
-      "size": 30647158,
-      "sha256": "5533b6bd764cf4976e5defc33db6997d3695fef8c9bbc6fc74b555eb3963f25b"
+      "name": "ShamsiTraySetup-1.4.23.exe",
+      "size": 30647130,
+      "sha256": "388301d3b5409dd9ba5ae27701da2a4504467138231da28755bf11b3c9783d37"
     }
   ]
 }
