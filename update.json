@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.23",
-  "notes": "## What's Changed\n\n### New\n\n- **A version change nothing else records** (نسخه): a setup run by hand moved the app from one version to another in silence. This boot compares what the settings store last ran with what it is running, and announces the change.\n- **Checks log which source answered** (منبع به‌روزرسانی): the update check's verdicts - which source replied, why a round failed - reach `shamsitray.log`, so the log alone can say whether the feed was even asked.\n- **Feed-only update checks** (به‌روزرسانی): this build is answered by `update.json` alone; the releases API is never contacted.\n\n### Fixed\n\n- **The uninstaller's icon** (حذف برنامه): `unins000.exe` no longer wears the app's logo, which made the install folder look like it held a second copy of the app. Setup and the uninstaller carry the built-in icons; Apps & Features still shows the app's own icon.\n\n### Testing this pair\n\n- This is the target of the pair: a 1.4.22 copy should offer exactly this version, downloaded and verified from the feed alone. When its own update flow installs it, the boot announces the new version; install it by hand instead and the same sentence arrives through the settings store's own record.\n",
+  "tag": "v1.4.24",
+  "notes": "### Added\n\n- **Parallel downloads**: fresh update downloads of 4 MiB or more are fetched as six ranged streams on separate connections and reassembled in place. A server that answers a range request with the whole file falls back to one stream.\n- **Background downloads**: press Esc or «ادامه در پس‌زمینه» on a running download to leave a small progress bubble in the tray corner. Click it to bring the download card back.\n- **Custom snooze inside the reminder card**: «زمان دلخواه…» now turns the card itself into a clock strip instead of opening a second window, and the strip stands in for the snoozed row while other reminders stay on screen.\n- **Reminder snooze confirmation**: after snoozing, the card names the day and time the reminder will return, with a «بازگردانی» link to undo it.\n\n### Changed\n\n- The calendar starts unpinned and always opens on today instead of a previously browsed month.\n\n### Fixed\n\n- The reminder card no longer leaves a keyboard focus ring on a control that was clicked with the mouse.\n\n### Testing this pair\n\n- This release is the update source for a 1.4.23 copy. Its offer shows these notes and its download uses the parallel path when the asset is large enough.\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.23.zip",
-      "size": 51967787,
-      "sha256": "711650cd66fc448a2d9dcca13c6fa0bb3227bbceb20c418aa1454b13f559fc07"
+      "name": "ShamsiTrayPortable-1.4.24.zip",
+      "size": 51998461,
+      "sha256": "4bebcda409a05886bd484279953f47079fc90e596760318468696f686cae73f9"
     },
     {
-      "name": "ShamsiTraySetup-1.4.23.exe",
-      "size": 30647130,
-      "sha256": "388301d3b5409dd9ba5ae27701da2a4504467138231da28755bf11b3c9783d37"
+      "name": "ShamsiTraySetup-1.4.24.exe",
+      "size": 30783907,
+      "sha256": "dc9de4addea60f59731db53b5dff9481d5f5cfc1f7466bc04af8199a1e9a19be"
     }
   ]
 }
