@@ -25,7 +25,7 @@ from utils.logger import install_qt_message_handler, setup_logging
 from utils.settings_migration import migrate_from_registry
 from utils.stylesheet_guard import install_stylesheet_guard
 from core.app_controller import SystemTrayIcon
-from core.update_checker import clear_applied_installer
+from core.update_checker import clear_applied_installer, is_newer_version
 from ui.widgets.confirm_dialog import ConfirmDialog
 from ui.windows.tutorial_window import TutorialWindow
 
@@ -45,6 +45,21 @@ def _handoff_failure_notice() -> None:
         # The handoff failure path must never break the exit itself; the
         # log line beside it carries the same fact.
         pass
+
+
+def _version_changed(recorded: str, running: str) -> bool:
+    """Whether two version strings name two different releases.
+
+    Not a string comparison: the running version can be padded to four parts
+    while the recorded one carries three (a tag spells "1.4.23", an exe
+    resource "1.4.23.0"), and announcing a change that did not happen is worse
+    than staying quiet. Two versions the numeric compare cannot read are
+    treated as unchanged for the same reason - the notice is a claim.
+    """
+    if recorded == running:
+        return False
+    return is_newer_version(recorded, running) or is_newer_version(running, recorded)
+
 
 # The frozen payload's smoke test, run by the release workflow against the
 # installed tree and the extracted portable tree. A probe, not a boot: it
@@ -355,18 +370,30 @@ def main():
     # installer target, and a portable tree replaced by hand leaves no handoff
     # note - the boot that finds a different version from the one this store
     # last ran is the only witness there is. A first run (no recorded version)
-    # has no "before" and stays silent.
+    # has no "before" and stays silent. A move UP is the same news the two
+    # app-driven paths above report, so it says it the same way; anything else
+    # (a move down, or two spellings the compare cannot read) keeps the neutral
+    # sentence, because "updated to" would be a lie about which way it went.
     last_run_version = str(
         settings.value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY, "") or "")
+    version_moved = _version_changed(last_run_version, APP_CONFIG.APP_VERSION)
     if not announced_version and not applied_version and last_run_version \
-            and last_run_version != APP_CONFIG.APP_VERSION:
-        logger.info("boot: the app moved from %s to %s outside its own update "
-                    "flow.", last_run_version, APP_CONFIG.APP_VERSION)
-        ConfirmDialog.notify(
-            None, "بروزرسانی",
-            f"نسخه برنامه اکنون {to_persian_digits(APP_CONFIG.APP_VERSION)} است.",
-            detail=f"نسخه قبلی {to_persian_digits(last_run_version)} بود.",
-            glyph=APP_CONFIG.FAS.FA_SQUARE_CHECK_SOLID)
+            and version_moved:
+        if is_newer_version(APP_CONFIG.APP_VERSION, last_run_version):
+            logger.info("boot: the app moved up from %s to %s outside its own "
+                        "update flow.", last_run_version, APP_CONFIG.APP_VERSION)
+            ConfirmDialog.notify(
+                None, "بروزرسانی",
+                f"برنامه با موفقیت به نسخه {to_persian_digits(APP_CONFIG.APP_VERSION)} بروزرسانی شد.",
+                glyph=APP_CONFIG.FAS.FA_SQUARE_CHECK_SOLID)
+        else:
+            logger.info("boot: the app now runs %s, not the recorded %s.",
+                        APP_CONFIG.APP_VERSION, last_run_version)
+            ConfirmDialog.notify(
+                None, "بروزرسانی",
+                f"نسخه برنامه اکنون {to_persian_digits(APP_CONFIG.APP_VERSION)} است.",
+                detail=f"نسخه قبلی {to_persian_digits(last_run_version)} بود.",
+                glyph=APP_CONFIG.FAS.FA_SQUARE_CHECK_SOLID)
     if last_run_version != APP_CONFIG.APP_VERSION:
         settings.setValue(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY,
                           APP_CONFIG.APP_VERSION)

@@ -375,7 +375,7 @@ class DateDistanceWindow(BaseFramelessWindow):
         self.add_keyboard_shortcut("Ctrl+Shift+C", self._copy_results_shortcut)
 
     def _install_arrow_maps(self) -> None:
-        """The distance window's declared lines (docs/arrow-key-map.md): the
+        """The distance window's declared lines (ui/widgets/arrow_navigation.py): the
         caption pair and the result column. A result line that says nothing is
         hidden, and hidden lines are skipped, so the column is exactly as long
         as the answer is. «کپی همه» keeps its Tab seat in the card corner and

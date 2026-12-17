@@ -984,7 +984,7 @@ class EventManagerWindow(BaseFramelessWindow):
         row.deleteLater()
 
     def _install_arrow_maps(self) -> None:
-        """The manager's declared lines (docs/arrow-key-map.md).
+        """The manager's declared lines (ui/widgets/arrow_navigation.py).
 
         The caption bar is one line («افزودن رویداد» · minimize · close) and the
         footer another (اimport · export). Each event row contributes its own

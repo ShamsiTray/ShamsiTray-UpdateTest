@@ -272,7 +272,7 @@ class ConfirmCard:
             self.confirm_button = self.buttons[0]
             self.cancel_button = self.buttons[1]
 
-        # The actions are one visual line (docs/arrow-key-map.md). The row is
+        # The actions are one visual line (ui/widgets/arrow_navigation.py). The row is
         # added first-action-on-the-right under RTL, so the left-to-right walk
         # is the add order reversed; the map pins what Qt's geometric walk
         # happened to do with two equal buttons and keeps it at three.

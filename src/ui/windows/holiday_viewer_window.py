@@ -216,7 +216,7 @@ class HolidayViewerWindow(BaseFramelessWindow):
             self.add_keyboard_shortcut(sequence, self._go_to_next_year)
 
     def _install_arrow_maps(self) -> None:
-        """The caption bar is the header row (docs/arrow-key-map.md): one line,
+        """The caption bar is the header row (ui/widgets/arrow_navigation.py): one line,
         left to right «سال بعد» · «سال قبل» · minimize · close. The year combo
         physically sits between the two stepper buttons but owns its own list
         keys, so it is in no line and «سال بعد» → «سال قبل» steps straight

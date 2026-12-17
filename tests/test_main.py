@@ -973,34 +973,75 @@ def _store_last_run_version(tmp_path, version):
                     encoding="utf-8")
 
 
-def _version_notices(stubbed):
+def _update_notices(stubbed):
+    """Every notice that claims something about the app's version: the neutral
+    sentence and the success one the update flows use."""
     return [(args, kwargs) for args, kwargs in stubbed.notifies
-            if len(args) > 2 and "نسخه برنامه اکنون" in args[2]]
+            if len(args) > 2 and ("نسخه برنامه اکنون" in args[2]
+                                  or args[2].startswith("برنامه با موفقیت"))]
 
 
-def test_main_announces_a_version_change_no_update_flow_recorded(
+def test_main_announces_a_move_up_with_the_success_wording(
         stubbed, monkeypatch, tmp_path):
     """A setup the user ran by hand records no installer target, and a portable
     tree copied into place leaves no handoff note: the store's own last-run
     version is the only witness an update landed, and the boot that finds a
-    different one says so - then records the new one."""
+    newer one says so - in the same words the app-driven paths use, because it
+    is the same news - then records the new one."""
     monkeypatch.setattr(APP_CONFIG, "APP_VERSION", "9.9.9")
     _store_last_run_version(tmp_path, "1.4.0")
 
     with pytest.raises(SystemExit):
         main_module.main()
 
-    notices = _version_notices(stubbed)
+    notices = _update_notices(stubbed)
     assert len(notices) == 1
     args, kwargs = notices[0]
-    assert "۹.۹.۹" in args[2]
-    assert "۱.۴.۰" in kwargs["detail"]
+    assert args[2] == "برنامه با موفقیت به نسخه ۹.۹.۹ بروزرسانی شد."
+    assert kwargs.get("detail") is None
     assert kwargs.get("danger") is None
     assert kwargs.get("glyph") == APP_CONFIG.FAS.FA_SQUARE_CHECK_SOLID
 
     from utils.json_settings import JsonSettings
 
     assert JsonSettings().value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY) == "9.9.9"
+
+
+def test_main_reports_a_move_down_without_claiming_an_upgrade(
+        stubbed, monkeypatch, tmp_path):
+    """"Updated to" is a claim about direction: an older build replacing a
+    newer one is still worth naming, and the neutral sentence names it without
+    lying about which way it went."""
+    monkeypatch.setattr(APP_CONFIG, "APP_VERSION", "1.4.0")
+    _store_last_run_version(tmp_path, "9.9.9")
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    notices = _update_notices(stubbed)
+    assert len(notices) == 1
+    args, kwargs = notices[0]
+    assert args[2] == "نسخه برنامه اکنون ۱.۴.۰ است."
+    assert "۹.۹.۹" in kwargs["detail"]
+    assert "بروزرسانی شد" not in args[2]
+
+
+def test_main_keeps_quiet_when_only_the_spelling_of_the_version_moved(
+        stubbed, tmp_path):
+    """A tag spells ``1.4.0`` where an exe resource spells ``1.4.0.0``: the
+    same release under two spellings is not a change, and announcing one would
+    tell the user their app just updated when nothing happened."""
+    _store_last_run_version(tmp_path, "1.4.0.0")
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    assert _update_notices(stubbed) == []
+
+    from utils.json_settings import JsonSettings
+
+    assert (JsonSettings().value(APP_CONFIG.LAST_RUN_VERSION_SETTING_KEY)
+            == APP_CONFIG.APP_VERSION)
 
 
 def test_main_keeps_quiet_when_the_version_did_not_move(stubbed, tmp_path):
@@ -1010,7 +1051,7 @@ def test_main_keeps_quiet_when_the_version_did_not_move(stubbed, tmp_path):
     with pytest.raises(SystemExit):
         main_module.main()
 
-    assert _version_notices(stubbed) == []
+    assert _update_notices(stubbed) == []
 
 
 def test_main_first_run_records_the_version_without_announcing(
@@ -1020,7 +1061,7 @@ def test_main_first_run_records_the_version_without_announcing(
     with pytest.raises(SystemExit):
         main_module.main()
 
-    assert _version_notices(stubbed) == []
+    assert _update_notices(stubbed) == []
 
     from utils.json_settings import JsonSettings
 
@@ -1042,7 +1083,6 @@ def test_main_does_not_double_announce_a_handoff_proven_update(
     with pytest.raises(SystemExit):
         main_module.main()
 
-    assert _version_notices(stubbed) == []
-    assert len([args for args, _kwargs in stubbed.notifies
-                if len(args) > 2 and "بروزرسانی شد" in args[2]]) == 1
+    assert len(_update_notices(stubbed)) == 1
+    assert "بروزرسانی شد" in _update_notices(stubbed)[0][0][2]
 

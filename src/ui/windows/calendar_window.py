@@ -154,7 +154,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self.add_keyboard_shortcut("Ctrl+PgDown", self._next_year_shortcut)
 
     def _install_arrow_maps(self) -> None:
-        """The popup's declared lines (docs/arrow-key-map.md): the header and
+        """The popup's declared lines (ui/widgets/arrow_navigation.py): the header and
         the sub-bar each walk as one line, and the vertical edges are pinned
         to the control the map names instead of a nearest-centre guess. The
         date grid keeps its own day/week walk and is in neither line."""

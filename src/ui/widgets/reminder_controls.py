@@ -835,7 +835,7 @@ class LeadChipPicker(QWidget):
 
         The value box between them is deliberately NOT a member: it is a text
         field, and this app keeps text fields out of the arrow graph so the
-        caret keys stay theirs (docs/arrow-key-map.md). Tab is how the box is
+        caret keys stay theirs (ui/widgets/arrow_navigation.py). Tab is how the box is
         reached, and inside it ↑/↓ step the lead.
         """
         return [ArrowMember(self._plus_button),

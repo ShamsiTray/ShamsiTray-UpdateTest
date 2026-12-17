@@ -192,7 +192,7 @@ class DateConverterWindow(YearRangeValidationMixin, BaseFramelessWindow):
         self.status_message.hide()
 
     def _install_arrow_maps(self) -> None:
-        """The converter's declared lines (docs/arrow-key-map.md): the caption
+        """The converter's declared lines (ui/widgets/arrow_navigation.py): the caption
         pair, «تبدیل» alone with its one way out, the two card rows and the
         elapsed span. The input row's day/month/year fields keep their own
         caret and list keys and are in no line - Tab is how they are reached -

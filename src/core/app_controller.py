@@ -27,15 +27,18 @@ from config import APP_CONFIG
 from core.event_service import EventService
 from core import portable_update
 from core.reminder_engine import (
+    SNOOZE_CUSTOM_KIND,
     SNOOZE_KINDS,
     allowed_snooze_kinds,
     collapse_due,
+    custom_snooze_available,
     due_reminders,
     newly_armed_past,
     parse_ack_id,
     prune_ack_ids,
     prune_snoozes,
     reminder_map,
+    snooze_target_allowed,
     snooze_until,
 )
 from portable_common import app_folder_in_temp
@@ -50,7 +53,8 @@ from ui.widgets.reminder_card import ReminderCard
 from ui.widgets.tray_menu import build_tray_menu
 from ui.widgets.menu_widgets import restyle_open_menus
 from ui.widgets.confirm_dialog import ConfirmDialog, pin_dialog_wrappers
-from ui.widgets.download_dialog import DownloadUpdateDialog, megabyte_text
+from ui.widgets.download_dialog import (DownloadProgressBubble,
+                                        DownloadUpdateDialog, megabyte_text)
 from core.update_checker import (
     APP_STATE_CURRENT,
     APP_STATE_FAILED,
@@ -141,6 +145,11 @@ UPDATE_CHECK_NOTICE_KEY = "update-check"
 # A refused portable apply re-words the notice already on screen rather than
 # stacking another window.
 PORTABLE_APPLY_NOTICE_KEY = "portable-apply"
+
+# The collapsed download's bubble keeps this much air from the work area's
+# bottom-right corner - the tray's own corner, where the icon it collapsed
+# from sits.
+DOWNLOAD_BUBBLE_EDGE_GAP_PX = 12
 
 # Windows broadcasts WM_TIMECHANGE to every top-level window, and the time
 # service can emit a burst of them while re-syncing. Coalescing them makes a
@@ -312,6 +321,13 @@ class SystemTrayIcon(QSystemTrayIcon):
         self._menu_deferral = None
         self._menu_deferral_payload = None
 
+        # A collapsed download's tray-corner bubble, and the last progress the
+        # controller saw: the bubble is created on the first collapse, so it
+        # has to be seeded from what the card already showed. Declared before
+        # the first _apply_theme() pass, which reaches an open bubble.
+        self._download_bubble = None
+        self._download_progress = (0, 0)
+
         self._load_settings()
         self._validate_and_apply_startup_setting()
         self._apply_theme()
@@ -392,7 +408,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         else:
             self.is_open_at_login = APP_CONFIG.AUTOSTART_FIRST_RUN_DEFAULT
 
-        self.always_on_top = self.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, True, type=bool)
+        self.always_on_top = self.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, False, type=bool)
         self.calendar_widget.set_always_on_top(self.always_on_top)
 
         choice = self._theme_choice()
@@ -418,6 +434,8 @@ class SystemTrayIcon(QSystemTrayIcon):
                 window.update_styles()
         if self.reminder_card is not None:
             self.reminder_card.update_styles()
+        if self._download_bubble is not None and self._download_bubble.isVisible():
+            self._download_bubble.update_styles()
         for dialog in QApplication.topLevelWidgets():
             if isinstance(dialog, (ConfirmDialog, DownloadUpdateDialog)) and dialog.isVisible():
                 dialog.update_styles()
@@ -1043,7 +1061,12 @@ class SystemTrayIcon(QSystemTrayIcon):
         dialog.adjustSize()
         center_on_screen(dialog, screen)
         dialog.canceled.connect(self.update_checker.cancel_download)
+        dialog.hide_requested.connect(self._collapse_download_dialog)
         self._download_dialog = dialog
+        self._download_progress = (0, 0)
+        # No bubble may outlive the transfer it described: a fresh card owns
+        # the corner now, and a leftover pill would point at the old one.
+        self._hide_download_bubble()
         dialog.show()
         logger.info(f"Downloading update {version} to {destination}")
         if not self.update_checker.download_update(asset_url, destination, sha256, version):
@@ -1054,17 +1077,104 @@ class SystemTrayIcon(QSystemTrayIcon):
             self._close_download_dialog()
 
     def _on_download_progress(self, received: int, total: int):
+        self._download_progress = (received, total)
         if self._download_dialog is not None:
             self._download_dialog.set_progress(received, total)
+        if self._download_bubble is not None and self._download_bubble.isVisible():
+            self._download_bubble.set_progress(received, total)
+            # The progress tick is the bubble's cheapest screen-change check:
+            # a taskbar or monitor move would otherwise leave the one way back
+            # to the card parked on a work area that no longer exists.
+            self._position_download_bubble()
+
+    def _collapse_download_dialog(self):
+        """Move the running download out of the way, leaving its bubble.
+
+        The card is hidden, not closed: the transfer keeps streaming and the
+        bubble in the tray corner is the way back to «لغو». A collapse with no
+        card on screen is a no-op (a second Esc while collapsed has nothing to
+        hide), and a collapse that cannot place the bubble is refused outright
+        - a hidden card with no bubble would be a download the user can no
+        longer see, let alone stop.
+        """
+        dialog = self._download_dialog
+        if dialog is None or not dialog.isVisible():
+            return
+        if not self._show_download_bubble():
+            return
+        dialog.hide()
+
+    def _show_download_bubble(self) -> bool:
+        """Park the collapsed download's bubble at the tray screen's corner.
+
+        Returns whether the bubble is up; the caller hides the card only when
+        it is."""
+        screen = self._tray_screen()
+        if screen is None:
+            logger.error("No screen available; leaving the download card on screen.")
+            return False
+        bubble = self._download_bubble
+        if bubble is None:
+            bubble = DownloadProgressBubble()
+            bubble.clicked.connect(self._restore_download_dialog)
+            self._download_bubble = bubble
+        bubble.set_progress(*self._download_progress)
+        self._position_download_bubble()
+        bubble.show()
+        bubble.raise_()
+        return True
+
+    def _position_download_bubble(self) -> None:
+        """Anchor the bubble at the tray screen's bottom-right corner.
+
+        Bottom-right is where Windows itself puts notifications and where the
+        tray icon the download collapsed from sits. The clamps keep the pill
+        inside the work area on all four edges - never assuming a bottom
+        taskbar - so a small or unusual desktop cannot park it off-screen,
+        where the only way back to the card would be invisible."""
+        bubble = self._download_bubble
+        if bubble is None:
+            return
+        screen = self._tray_screen()
+        if screen is None:
+            logger.error("No screen available; leaving the download bubble unpositioned.")
+            return
+        work = screen.availableGeometry()
+        x = max(work.left(), work.right() - bubble.width() - DOWNLOAD_BUBBLE_EDGE_GAP_PX)
+        x = min(x, work.right() - bubble.width())
+        y = max(work.top(), work.bottom() - bubble.height() - DOWNLOAD_BUBBLE_EDGE_GAP_PX)
+        y = min(y, work.bottom() - bubble.height())
+        bubble.move(int(x), int(y))
+
+    def _restore_download_dialog(self):
+        """Bring the collapsed download back: the bubble's whole job."""
+        if self._download_bubble is not None:
+            self._download_bubble.hide()
+        dialog = self._download_dialog
+        if dialog is None:
+            return
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _close_download_dialog(self):
+        self._hide_download_bubble()
+        self._download_progress = (0, 0)
         if self._download_dialog is not None:
             dialog = self._download_dialog
             self._download_dialog = None  # clear first: close() re-enters reject paths
             # dismiss() skips the overridden reject(), so closing after a SUCCESS
-            # or a failure does not re-emit `canceled` (Qt's default
-            # closeEvent -> reject() chain would have fired it every time).
+            # or a failure neither re-emits `canceled` nor asks for a bubble.
             dialog.dismiss()
+
+    def _hide_download_bubble(self):
+        """Take the collapsed download's bubble down for good."""
+        bubble = self._download_bubble
+        if bubble is None:
+            return
+        self._download_bubble = None
+        bubble.hide()
+        bubble.deleteLater()
 
     def _on_update_downloaded(self, path: str, version: str):
         """Close the progress card and hand the verified file to its flavor.
@@ -1784,9 +1894,10 @@ class SystemTrayIcon(QSystemTrayIcon):
             APP_CONFIG.REMINDERS_SNOOZE_SETTING_KEY,
             {value: until.isoformat() for value, until in snoozes.items()})
 
-    def _snooze_reminder(self, ack_ids: list, kind: str) -> None:
+    def _snooze_reminder(self, ack_ids: list, kind: str,
+                         target: Optional[datetime.datetime] = None) -> None:
         """Snooze one card row's id group: the rows leave the card now and
-        return at the kind's resurface time.
+        return at the choice's resurface time.
 
         A collapsed row stands for every accumulated due day of its event
         (the row's ``ids``), so the ask carries the whole group and each day
@@ -1796,16 +1907,25 @@ class SystemTrayIcon(QSystemTrayIcon):
         now an honest stored snooze rather than the acknowledgment it used
         to be.
 
+        ``kind`` is one of the engine's fixed spans, or ``SNOOZE_CUSTOM_KIND``
+        for the «زمان دلخواه» row: that ask names no span, so the card turns
+        into its clock strip (``begin_custom_snooze``) with ``target`` None,
+        and the clock the user commits comes back through
+        ``_apply_custom_snooze`` - a fresh re-check, since the minute can
+        move while the strip sits open.
+
         The ask re-checks the facts it was shown against the live store
         (the ``ask_is_stale`` rule): the row must still be on the card and
         each id still due before anything is stored - stale ids are dropped
         from the group, and a group with nothing left changes nothing. A
-        kind whose resurface would land past the event day is refused the
-        same way: the menu never offered it, the event loop an open menu
-        runs can still move the minute underneath it, and a
-        stored-but-never-surfacing snooze is the dishonest outcome
-        (:func:`allowed_snooze_kinds`)."""
-        if kind not in SNOOZE_KINDS or self.reminder_card is None:
+        resurface that is not an honest target is refused the same way: the
+        menu never offered an impossible kind, but it runs its own event loop
+        and the minute can move under it, so a target that stopped being
+        honest is never stored (:func:`snooze_target_allowed`)."""
+        is_custom = kind == SNOOZE_CUSTOM_KIND
+        if not is_custom and kind not in SNOOZE_KINDS:
+            return
+        if self.reminder_card is None:
             return
         row = next((item for item in self.reminder_card._rows
                     if list(item.ids) == list(ack_ids)), None)
@@ -1819,9 +1939,49 @@ class SystemTrayIcon(QSystemTrayIcon):
         ids = [value for value in row.ids if value in due]
         if not ids:
             return
-        if kind not in allowed_snooze_kinds(row.occurrence, row.fire_at, now):
+        if is_custom:
+            if target is None:
+                # The clock is the user's to name, so the card itself turns
+                # into the strip - no dialog, no second surface to find.
+                self.reminder_card.begin_custom_snooze(
+                    ids, row.occurrence, now, row.fire_at.strftime("%H:%M"))
+                return
+            if not snooze_target_allowed(row.occurrence, target, now):
+                return
+            until = target
+        else:
+            if kind not in allowed_snooze_kinds(row.occurrence, row.fire_at, now):
+                return
+            until = snooze_until(kind, now, row.fire_at)
+        self._store_snooze(ids, until, now)
+
+    def _apply_custom_snooze(self, ack_ids: list, target,
+                             occurrence) -> None:
+        """The strip's clock was committed: store the explicit target.
+
+        The strip runs no event loop of its own (it is the card's surface),
+        but a minute tick can still fire while it sits open, so both of its
+        verdicts are re-read against a fresh clock: the honesty rule first
+        (a target now past the event day is refused) and then the stale-ask
+        rule (an id that stopped being due is dropped from the group). A
+        group with nothing left changes nothing."""
+        if target is None or self.reminder_card is None:
             return
-        until = snooze_until(kind, now, row.fire_at)
+        now = self._reminder_now()
+        if not snooze_target_allowed(occurrence, target, now):
+            return
+        today = jdatetime.date.fromgregorian(date=now.date())
+        stored = self._read_acked_reminders()
+        due = {item.ack_id for item in
+               due_reminders(self.user_events, now, acked=stored, today=today)}
+        ids = [value for value in ack_ids if value in due]
+        if not ids:
+            return
+        self._store_snooze(ids, target, now)
+
+    def _store_snooze(self, ids: list, until: datetime.datetime,
+                      now: datetime.datetime) -> None:
+        """Write one snooze round and let the card answer for it."""
         snoozed = self._read_snoozes()
         for value in ids:
             snoozed[value] = until
@@ -1829,7 +1989,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         # The confirmation rides in BEFORE the evaluate: the reconcile that
         # drops the row then finds the hold already set and keeps the card
         # up for the line even when this was the last row.
-        self.reminder_card.begin_snooze_confirmation(until, kind, ids)
+        self.reminder_card.begin_snooze_confirmation(until, now, ids)
         self._evaluate_reminders()
 
     def _undo_snooze(self, ack_ids: list) -> None:
@@ -1890,6 +2050,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         card.jump_requested.connect(self._jump_to_reminder_date)
         card.acknowledge_requested.connect(self._ack_reminder_ids)
         card.snooze_requested.connect(self._snooze_reminder)
+        card.custom_snooze_requested.connect(self._apply_custom_snooze)
         card.snooze_undo_requested.connect(self._undo_snooze)
         # An in-place confirmation leaving re-fits the card's height on its
         # own timer; the anchor belongs to the controller's positioning, so
@@ -1907,6 +2068,8 @@ class SystemTrayIcon(QSystemTrayIcon):
         Only a card that is up moves; a hidden one re-reads the screen when
         the next round surfaces it (a mismatch nobody could see anyway)."""
         self._retarget_reminder_card()
+        if self._download_bubble is not None and self._download_bubble.isVisible():
+            self._position_download_bubble()
 
     def _wire_reminder_card_screen(self, screen) -> None:
         """Point the card's work-area mover at ``screen``, the one it anchors on.
@@ -1980,8 +2143,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         for row in self.reminder_card._rows:
             item = items.get((row.key, row.occurrence))
             if item is not None:
-                row.set_snooze_kinds(
-                    allowed_snooze_kinds(item.occurrence, item.fire_at, now))
+                row.set_snooze_options(
+                    allowed_snooze_kinds(item.occurrence, item.fire_at, now),
+                    custom=custom_snooze_available(item.occurrence, now))
         if was_hidden and self.reminder_card.row_count():
             # A card that was down re-reads the tray's screen before it
             # surfaces: the monitor may have moved under it while hidden.
@@ -2305,9 +2469,12 @@ class SystemTrayIcon(QSystemTrayIcon):
         return self.calendar_widget.consume_outside_click_dismissal()
 
     def show_calendar(self):
-        # Stay on the month the user was browsing; the calendar snaps back to today
-        # automatically on day changes (midnight timer / system time change).
-        self.calendar_widget.fill_calendar_grid()
+        # Every open starts on today. The month a previous open was browsing is
+        # not a preference: the popup is a flyout that a stray click elsewhere
+        # closes, so reopening where the user left off looks like the calendar
+        # opened on the wrong month. Deliberate browsing keeps its own tools
+        # («امروز», go-to-date, the month arrows).
+        self.calendar_widget.go_to_today()
         self.calendar_widget.update_styles()
 
         # Position on the monitor that actually hosts the tray icon (not blindly

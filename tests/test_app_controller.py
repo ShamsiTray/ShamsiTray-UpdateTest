@@ -682,6 +682,7 @@ def test_download_update_wires_dialog_and_installer(tray, monkeypatch):
     basename) - a reused copy is the file the release shipped, never a
     renamed stand-in."""
     canceled_slots = []
+    hide_slots = []
 
     class FakeDialog:
         def __init__(self, version, parent=None, screen=None):
@@ -695,6 +696,8 @@ def test_download_update_wires_dialog_and_installer(tray, monkeypatch):
             self.geometry_calls = []
             self.canceled = type("Signal", (), {
                 "connect": staticmethod(lambda slot: canceled_slots.append(slot))})()
+            self.hide_requested = type("Signal", (), {
+                "connect": staticmethod(lambda slot: hide_slots.append(slot))})()
 
         def adjustSize(self):
             self.geometry_calls.append("adjustSize")
@@ -744,6 +747,9 @@ def test_download_update_wires_dialog_and_installer(tray, monkeypatch):
         "http://x/ShamsiTraySetup-1.4.1.exe")
     assert dest.parent != APP_CONFIG.USER_DATA_DIR
     assert canceled_slots == [tray.update_checker.cancel_download]
+    # A collapse is a different act from a cancel: Esc and «ادامه در پسزمینه»
+    # hide the card, they never abort the transfer behind it.
+    assert hide_slots == [tray._collapse_download_dialog]
     # size-truth first: adjustSize, then centered on the tray's screen, shown last.
     assert tray._download_dialog.geometry_calls == ["adjustSize", "move", "show"]
     assert tray._download_dialog.last_move == (fake_geo.center().x() - 340 // 2,
@@ -769,6 +775,147 @@ def test_download_progress_forwards_to_dialog(tray):
     tray._download_dialog = FakeDialog()
     tray._on_download_progress(25, 100)
     assert tray._download_dialog.updates == [(25, 100)]
+
+
+# --- collapsing a running download into the tray corner ----------------------------
+
+
+def _start_a_running_download(tray, monkeypatch, geometry=QRect(0, 0, 1920, 1040)):
+    """Wire the real card the way a tray flow does, with no network behind it."""
+    fake_screen = _FakeScreen(geometry)
+    monkeypatch.setattr(tray, "_tray_screen", lambda: fake_screen)
+    monkeypatch.setattr(tray.update_checker, "download_update", lambda *a: True)
+    tray._download_update("1.4.1", "http://x/ShamsiTraySetup-1.4.1.exe", "sha")
+    return tray._download_dialog, fake_screen
+
+
+def test_esc_collapses_a_running_download_into_the_tray_corner(tray, monkeypatch):
+    """Esc gets the card out of the way without killing the transfer.
+
+    The card is hidden, a compact bubble appears at the work area's
+    bottom-right, and the bubble already says how far the transfer got - the
+    collapse lands mid-download, not at zero.
+    """
+    dialog, screen = _start_a_running_download(tray, monkeypatch)
+    work = screen.availableGeometry()
+    tray._on_download_progress(30, 100)
+
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+
+    assert not dialog.isVisible()
+    assert tray._download_dialog is dialog  # hidden, not closed
+    bubble = tray._download_bubble
+    assert bubble is not None and bubble.isVisible()
+    assert bubble.percent_label.text() == "۳۰٪"
+    assert bubble.size_label.text().endswith("مگابایت")
+    # The tray's own corner of that screen, with the card's air from the edge.
+    assert bubble.x() == work.right() - bubble.width() - \
+        controller_module.DOWNLOAD_BUBBLE_EDGE_GAP_PX
+    assert bubble.y() == work.bottom() - bubble.height() - \
+        controller_module.DOWNLOAD_BUBBLE_EDGE_GAP_PX
+    tray._close_download_dialog()
+
+
+def test_the_collapse_button_is_the_same_collapse(tray, monkeypatch):
+    """«ادامه در پسزمینه» is the visible half of the Esc path."""
+    dialog, _screen = _start_a_running_download(tray, monkeypatch)
+    tray._on_download_progress(10, 100)
+
+    dialog.hide_button.click()
+
+    assert not dialog.isVisible()
+    assert tray._download_bubble is not None and tray._download_bubble.isVisible()
+    tray._close_download_dialog()
+
+
+def test_the_bubble_is_the_way_back_to_the_card(tray, monkeypatch):
+    """A click on the bubble restores the card with its progress intact."""
+    dialog, _screen = _start_a_running_download(tray, monkeypatch)
+    tray._on_download_progress(45, 100)
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+
+    tray._download_bubble.clicked.emit()
+
+    assert dialog.isVisible()
+    assert not tray._download_bubble.isVisible()
+    # The card kept streaming while collapsed: it still shows where it got to.
+    assert dialog.progress.value() == 45
+    tray._close_download_dialog()
+
+
+def test_a_collapsed_download_still_shows_its_progress(tray, monkeypatch):
+    """The bubble is not a static badge: it follows the transfer."""
+    dialog, _screen = _start_a_running_download(tray, monkeypatch)
+    tray._on_download_progress(0, 100)
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    bubble = tray._download_bubble
+    assert bubble.percent_label.text() == "۰٪"
+
+    tray._on_download_progress(62, 100)
+
+    assert bubble.percent_label.text() == "۶۲٪"
+    tray._close_download_dialog()
+
+
+def test_completion_closes_the_bubble_and_goes_straight_to_the_apply_ask(
+        tray, monkeypatch):
+    """A transfer that finishes while collapsed owes the user the ask, not a
+    stray bubble over a download that is already over."""
+    asked = []
+    monkeypatch.setattr(controller_module.ConfirmDialog, "ask",
+                        staticmethod(lambda *a, **k: asked.append(a) or False))
+    dialog, _screen = _start_a_running_download(tray, monkeypatch)
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+
+    tray._on_update_downloaded(r"C:\Temp\ShamsiTraySetup-1.4.1.exe", "1.4.1")
+
+    assert tray._download_bubble is None
+    assert not dialog.isVisible()
+    assert len(asked) == 1
+
+
+def test_a_failure_closes_the_bubble_before_its_retry_notice(tray, monkeypatch):
+    """The failure path offers the three-way retry card; a bubble left behind
+    would point at a card that is already gone."""
+    monkeypatch.setattr(controller_module.ConfirmDialog, "choose",
+                        staticmethod(lambda *a, **k: "باشه"))
+    dialog, _screen = _start_a_running_download(tray, monkeypatch)
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+
+    tray._on_download_failed("timeout")
+
+    assert tray._download_bubble is None
+    assert not dialog.isVisible()
+    assert tray._download_dialog is None
+
+
+def test_a_collapse_with_no_screen_keeps_the_card_up(tray, monkeypatch):
+    """Never hide the card without the bubble: a download the user cannot see
+    is a download they cannot stop."""
+    dialog, _screen = _start_a_running_download(tray, monkeypatch)
+    monkeypatch.setattr(tray, "_tray_screen", lambda: None)
+
+    tray._collapse_download_dialog()
+
+    assert dialog.isVisible()
+    assert tray._download_bubble is None
+    tray._close_download_dialog()
+
+
+def test_a_second_collapse_is_a_no_op(tray, monkeypatch):
+    """A collapse on an already-collapsed download must not disturb the
+    bubble it left (or the transfer behind it)."""
+    dialog, _screen = _start_a_running_download(tray, monkeypatch)
+    tray._on_download_progress(70, 100)
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    bubble = tray._download_bubble
+
+    tray._collapse_download_dialog()
+
+    assert not dialog.isVisible()
+    assert tray._download_bubble is bubble and bubble.isVisible()
+    assert bubble.percent_label.text() == "۷۰٪"
+    tray._close_download_dialog()
 
 
 def test_update_downloaded_runs_installer_on_confirm(tray, monkeypatch):
@@ -2374,9 +2521,12 @@ def test_tray_menu_rows_read_actions_before_settings(tray):
 
 # --- always-on-top toggle -------------------------------------------------------------------
 
-def test_calendar_is_pinned_by_default(tray):
-    assert tray.always_on_top is True
-    assert tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+def test_calendar_is_unpinned_by_default(tray):
+    """A fresh install starts unpinned: the popup is a flyout that closes on
+    focus loss, and pinning it over the user's work is the surprising start
+    state. A stored True still pins (the test below)."""
+    assert tray.always_on_top is False
+    assert not tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
 
 
 def test_toggle_always_on_top_applies_and_persists(tray):
@@ -2418,6 +2568,18 @@ def test_saved_unpinned_preference_applies_on_boot(user_data, qtbot, fake_startu
     assert not tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
 
 
+def test_saved_pinned_preference_applies_on_boot(user_data, qtbot, fake_startup_registry):
+    """The new default never overrides a choice already made."""
+    from utils.json_settings import JsonSettings
+
+    settings = JsonSettings(APP_CONFIG.SETTINGS_FILE_PATH)
+    settings.setValue(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, True)
+    tray = SystemTrayIcon(settings=settings, startup_registry=fake_startup_registry)
+
+    assert tray.always_on_top is True
+    assert tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+
+
 def _always_on_top_widget(tray):
     menu = tray.contextMenu()
     return next(w for w in menu.findChildren(IconCheckboxActionWidget)
@@ -2425,17 +2587,24 @@ def _always_on_top_widget(tray):
 
 
 def test_menu_row_shows_the_current_state(tray):
-    assert _always_on_top_widget(tray).isChecked() is True
-
-    tray._toggle_always_on_top(False)
-    tray._setup_context_menu()
-
     assert _always_on_top_widget(tray).isChecked() is False
 
+    tray._toggle_always_on_top(True)
+    tray._setup_context_menu()
 
-def test_clicking_the_menu_row_unpins_the_calendar(tray):
+    assert _always_on_top_widget(tray).isChecked() is True
+
+
+def test_clicking_the_menu_row_pins_and_unpins_the_calendar(tray):
     widget = _always_on_top_widget(tray)
     QTest.mouseClick(widget, Qt.MouseButton.LeftButton)
+
+    assert tray.always_on_top is True
+    assert tray.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, None, type=bool) is True
+    assert tray.calendar_widget.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+
+    tray._setup_context_menu()
+    QTest.mouseClick(_always_on_top_widget(tray), Qt.MouseButton.LeftButton)
 
     assert tray.always_on_top is False
     assert tray.settings.value(APP_CONFIG.ALWAYS_ON_TOP_SETTING_KEY, None, type=bool) is False
@@ -2700,6 +2869,37 @@ def test_other_activation_reasons_ignored(tray, monkeypatch):
     monkeypatch.setattr(tray, "show_calendar", lambda: shown.append(1))
     tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Context)
     assert shown == []
+
+
+# --- the calendar opens on today -----------------------------------------------------------
+
+
+def test_reopening_the_calendar_lands_on_today(tray):
+    """The popup is a flyout a stray click closes, so the month a previous open
+    was browsing must not survive: reopening where the user left off reads as
+    the calendar opening on the wrong month."""
+    tray.show_calendar()
+    tray.calendar_widget.go_to_date(1402, 3, 5)
+    assert tray.calendar_widget.display_date != jdatetime.date.today()
+
+    tray.calendar_widget.hide()
+    tray.show_calendar()
+
+    today = jdatetime.date.today()
+    assert tray.calendar_widget.display_date == today
+    assert tray.calendar_widget.selected_date == today
+
+
+def test_the_reminder_jump_still_lands_on_its_own_day(tray):
+    """The reopen reset runs before the jump's own navigation, so a reminder
+    opened from a hidden calendar still shows the occurrence it names."""
+    occurrence = jdatetime.date.fromgregorian(
+        date=datetime.date.today() + datetime.timedelta(days=40))
+    tray._jump_to_reminder_date("1404-01-01", occurrence)
+
+    assert (tray.calendar_widget.display_date.year,
+            tray.calendar_widget.display_date.month) == (occurrence.year, occurrence.month)
+    assert tray.calendar_widget.selected_date == occurrence
 
 
 # --- import / export flows -----------------------------------------------------------------
@@ -3407,6 +3607,8 @@ def test_download_update_rejected_request_closes_dialog(tray, monkeypatch):
             self.pos = None
             self.canceled = type("Signal", (), {
                 "connect": staticmethod(lambda slot: canceled_slots.append(slot))})()
+            self.hide_requested = type("Signal", (), {
+                "connect": staticmethod(lambda slot: None)})()
 
         def adjustSize(self):
             pass

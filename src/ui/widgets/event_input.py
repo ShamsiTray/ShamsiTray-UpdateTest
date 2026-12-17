@@ -1069,7 +1069,7 @@ class EventInputWidget(QWidget):
         self.entry_focus.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _install_arrow_maps(self) -> None:
-        """The editor's declared lines (docs/arrow-key-map.md).
+        """The editor's declared lines (ui/widgets/arrow_navigation.py).
 
         The text box, the recurrence combo and the date row's fields keep
         their own arrow walks, so they are never part of a line. The wide
