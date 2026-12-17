@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.24",
-  "notes": "### Added\n\n- **Parallel downloads**: fresh update downloads of 4 MiB or more are fetched as six ranged streams on separate connections and reassembled in place. A server that answers a range request with the whole file falls back to one stream.\n- **Background downloads**: press Esc or «ادامه در پس‌زمینه» on a running download to leave a small progress bubble in the tray corner. Click it to bring the download card back.\n- **Custom snooze inside the reminder card**: «زمان دلخواه…» now turns the card itself into a clock strip instead of opening a second window, and the strip stands in for the snoozed row while other reminders stay on screen.\n- **Reminder snooze confirmation**: after snoozing, the card names the day and time the reminder will return, with a «بازگردانی» link to undo it.\n\n### Changed\n\n- The calendar starts unpinned and always opens on today instead of a previously browsed month.\n\n### Fixed\n\n- The reminder card no longer leaves a keyboard focus ring on a control that was clicked with the mouse.\n\n### Testing this pair\n\n- This release is the update source for a 1.4.23 copy. Its offer shows these notes and its download uses the parallel path when the asset is large enough.\r\n",
+  "tag": "v1.4.25",
+  "notes": "### Changed\n\n- Same feature content as 1.4.24, released as the update target for a 1.4.24 copy so the update offer and download can be retested end to end.\n\n### Testing this pair\n\n- This release is the update source for a 1.4.24 copy (installed or portable). Its offer shows these notes and its download uses the parallel path when the asset is large enough.\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.24.zip",
-      "size": 51998461,
-      "sha256": "4bebcda409a05886bd484279953f47079fc90e596760318468696f686cae73f9"
+      "name": "ShamsiTrayPortable-1.4.25.zip",
+      "size": 51998097,
+      "sha256": "9e3593223709b571423c91be7b04a493efabb0e33474159c653669f999a039f8"
     },
     {
-      "name": "ShamsiTraySetup-1.4.24.exe",
-      "size": 30783907,
-      "sha256": "dc9de4addea60f59731db53b5dff9481d5f5cfc1f7466bc04af8199a1e9a19be"
+      "name": "ShamsiTraySetup-1.4.25.exe",
+      "size": 30794859,
+      "sha256": "fe689caed6ee52bd17c18882d4854ed43eab2908d3e0828982f0b3b9d5a6e812"
     }
   ]
 }
