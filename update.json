@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.26",
-  "notes": "### Fixed\n\n- The installer and the uninstaller it writes both wear the app's icon again instead of Inno Setup's stock icon.\n- The startup calendar warm-up no longer swallows the first tray click on some launches.\n\n### Testing this pair\n\n- This release is the baseline for a 1.4.26 to 1.4.27 update test: install it (or unpack the portable bundle), then take the update offer once 1.4.27 is published.\r\n",
+  "tag": "v1.4.27",
+  "notes": "### Changed\n\n- Same content as 1.4.26, released as the update target for a 1.4.26 copy so the update offer, download and apply can be retested end to end.\n\n### Testing this pair\n\n- This release is the update source for a 1.4.26 copy (installed or portable).\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.26.zip",
-      "size": 51998068,
-      "sha256": "802b8e475c1b20a2ae9481b211c792eacbef1404d05021103487cd2853dffbd2"
+      "name": "ShamsiTrayPortable-1.4.27.zip",
+      "size": 51996360,
+      "sha256": "3d70c54fd1cecc395ca50cf52f0f4c0e3de93e8a761f8e0aa4351a6efcb317e0"
     },
     {
-      "name": "ShamsiTraySetup-1.4.26.exe",
-      "size": 30686465,
-      "sha256": "90e29b6873726d55cb75547737fcd83c27cf37258d9f35d3473097e6ac1c322a"
+      "name": "ShamsiTraySetup-1.4.27.exe",
+      "size": 30684247,
+      "sha256": "248ac03aa8522ddbee00b1c804bb2c4b99812c9b2e6c2367a68e6dd1f8ee89df"
     }
   ]
 }
