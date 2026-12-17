@@ -69,6 +69,17 @@ falls back to GitHub's generated notes. Keep the heading shape:
 - Dragging frameless windows keeps working when the pointer leaves them, and closing the tutorial with Alt+F4 no longer causes glitches.
 - The tray icon's day number is easier to read on two-digit days, and wide dates are no longer clipped.
 
+## [1.4.26] - 2026-12-17
+
+### Fixed
+
+- The installer and the uninstaller it writes both wear the app's icon again instead of Inno Setup's stock icon.
+- The startup calendar warm-up no longer swallows the first tray click on some launches.
+
+### Testing this pair
+
+- This release is the baseline for a 1.4.26 to 1.4.27 update test: install it (or unpack the portable bundle), then take the update offer once 1.4.27 is published.
+
 ## [1.4.25] - 2026-12-17
 
 ### Changed
