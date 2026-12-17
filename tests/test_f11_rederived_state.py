@@ -132,6 +132,8 @@ def test_the_always_on_top_row_leaves_the_open_popup_and_menu_alone(tray, monkey
     application and Qt closes every open popup - so the row alone dismissed
     the menu it was clicked in, unlike the other three checkbox rows.
     """
+    tray._toggle_always_on_top(True)
+    tray._setup_context_menu()
     calendar = _open_popup(tray)
     _as_the_apps_active_window(monkeypatch, calendar)
     with _popped_menu(tray) as menu:

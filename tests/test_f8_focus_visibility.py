@@ -44,6 +44,7 @@ def test_tab_walk_after_offscreen_activation_is_cleared(tray, qtbot):
     if QApplication.platformName() != "offscreen":
         pytest.skip("offscreen activation is not a native-window behavior")
     calendar = tray.calendar_widget
+    calendar.set_always_on_top(True)
     calendar.show()
     qtbot.wait(20)
     QApplication.setActiveWindow(None)

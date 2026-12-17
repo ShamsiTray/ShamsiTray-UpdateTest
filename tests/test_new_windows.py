@@ -821,7 +821,7 @@ def test_manager_editor_overlay_keeps_margins_in_its_tallest_state(manager):
     manager._on_add_requested()
     # A future date raises the firable ceiling to the full 30 days the
     # tallest state needs (today's date caps the leads at none).
-    editor.date_row.set_date(jdatetime.date(1405, 10, 25))
+    editor.date_row.set_date(jdatetime.date.today() + jdatetime.timedelta(days=60))
     QApplication.processEvents()
     editor.reminder_checkbox.setChecked(True)
     QApplication.processEvents()
@@ -888,7 +888,7 @@ def test_manager_stepper_rides_the_chip_row_without_moving_the_card(manager):
     the controls."""
     editor = manager.event_input_widget
     manager._on_add_requested()
-    editor.date_row.set_date(jdatetime.date(1405, 10, 25))
+    editor.date_row.set_date(jdatetime.date.today() + jdatetime.timedelta(days=60))
     QApplication.processEvents()
     editor.reminder_checkbox.setChecked(True)
     QApplication.processEvents()
@@ -931,7 +931,7 @@ def test_the_manager_editor_summary_holds_its_line_while_the_clock_is_typed(
     never empty while the reminder is ticked."""
     editor = manager.event_input_widget
     manager._on_add_requested()
-    editor.date_row.set_date(jdatetime.date(1405, 10, 25))
+    editor.date_row.set_date(jdatetime.date.today() + jdatetime.timedelta(days=60))
     QApplication.processEvents()
     editor.reminder_checkbox.setChecked(True)
     QApplication.processEvents()
@@ -1173,7 +1173,7 @@ def test_the_wide_editor_measure_keeps_no_transient_picker_row(manager):
     the overlay reads is the live layout's own measure."""
     editor = manager.event_input_widget
     manager._on_add_requested()
-    editor.date_row.set_date(jdatetime.date(1405, 10, 25))
+    editor.date_row.set_date(jdatetime.date.today() + jdatetime.timedelta(days=60))
     QApplication.processEvents()
     editor.reminder_checkbox.setChecked(True)
     QApplication.processEvents()
@@ -2542,7 +2542,7 @@ def test_the_manager_editor_bare_rows_ink_on_the_content_edge(manager):
     manager._on_add_requested()
     editor = manager.event_input_widget
     QApplication.processEvents()
-    editor.date_row.set_date(jdatetime.date(1405, 10, 25))
+    editor.date_row.set_date(jdatetime.date.today() + jdatetime.timedelta(days=60))
     QApplication.processEvents()
     editor.reminder_checkbox.setChecked(True)
     QApplication.processEvents()
