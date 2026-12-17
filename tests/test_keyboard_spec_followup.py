@@ -126,11 +126,29 @@ def test_manager_delete_dialog_enter_agrees(tray, qtbot):
     QApplication.setActiveWindow(window)
     seen = []
 
-    def answer():
+    def open_ask():
+        """The delete ask, found without trusting global window activation."""
         dialog = QApplication.activeModalWidget()
-        seen.append((dialog, QApplication.focusWidget()))
-        if dialog is not None:
-            QTest.keyClick(QApplication.focusWidget(), Qt.Key.Key_Return)
+        if isinstance(dialog, ConfirmDialog) and dialog.isVisible():
+            return dialog
+        for candidate in QApplication.topLevelWidgets():
+            if isinstance(candidate, ConfirmDialog) and candidate.isVisible():
+                return candidate
+        return None
+
+    def answer():
+        dialog = open_ask()
+        if dialog is None:
+            if not seen:
+                timer.start(10)
+            return
+        # The offscreen platform can leave the global focus on the manager's
+        # delete glyph while the modal dialog owns its own focus child; ask the
+        # dialog itself, or the key lands on the glyph and opens a second ask
+        # that nothing is left to answer.
+        focused = dialog.focusWidget()
+        seen.append((dialog, focused))
+        QTest.keyClick(focused, Qt.Key.Key_Return)
 
     # The ask runs its own modal loop, so a child timer answers it from inside.
     timer = QTimer(window)

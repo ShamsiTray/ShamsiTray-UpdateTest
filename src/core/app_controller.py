@@ -2527,20 +2527,21 @@ class SystemTrayIcon(QSystemTrayIcon):
         # whatever other program the user is working in.
         without_activating = Qt.WidgetAttribute.WA_ShowWithoutActivating
         was_set = popup.testAttribute(without_activating)
-        popup.setAttribute(without_activating, True)
-        try:
-            popup.move(-10000, -10000)
-            popup.show()
-            # A bare processEvents() dispatches USER INPUT too, so a tray click
-            # landing inside this tick saw the (hidden, off-screen) calendar as
-            # visible and only hid it again - the first click after launch was
-            # swallowed. Excluding input events keeps the prewarm to paint/layout
-            # delivery; the click is handled after the calendar is hidden and the
-            # toggle logic sees the real state.
-            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
-        finally:
-            popup.hide()
-            popup.setAttribute(without_activating, was_set)
+        with popup.suspend_outside_dismissal():
+            popup.setAttribute(without_activating, True)
+            try:
+                popup.move(-10000, -10000)
+                popup.show()
+                # A bare processEvents() dispatches USER INPUT too, so a tray click
+                # landing inside this tick saw the (hidden, off-screen) calendar as
+                # visible and only hid it again - the first click after launch was
+                # swallowed. Excluding input events keeps the prewarm to paint/layout
+                # delivery; the click is handled after the calendar is hidden and the
+                # toggle logic sees the real state.
+                QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+            finally:
+                popup.hide()
+                popup.setAttribute(without_activating, was_set)
 
     def _set_startup_registry(self, enable: bool) -> bool:
         """Write/remove the autostart Run key; True only when the registry now

@@ -16,6 +16,7 @@ It handles common functionality such as:
   ``CLOSE_ON_OUTSIDE_CLICK_WHEN_UNPINNED`` while they are not pinned.
 """
 import time
+from contextlib import contextmanager
 from typing import Callable, Optional
 
 from PySide6.QtCore import QEvent, QRectF, Qt
@@ -95,6 +96,9 @@ class BaseFramelessWindow(HoverDriverMixin, FramelessDragMixin, QWidget):
         # When the last outside-click dismissal happened (see
         # consume_outside_click_dismissal).
         self._outside_dismissed_at = None
+        # Set while the app shows the popup for its own off-screen prewarm: that
+        # synthetic show is not a user dismissal and must leave no marker.
+        self._outside_dismissal_suspended = False
         # Supplied by the controller: "is the cursor over the tray icon right
         # now?". The answer is taken when a dismissal is RECORDED, not when the
         # tray icon's click is delivered - the press hides the popup and that
@@ -187,9 +191,26 @@ class BaseFramelessWindow(HoverDriverMixin, FramelessDragMixin, QWidget):
             return
         handle.setFlags(updated)
 
+    @contextmanager
+    def suspend_outside_dismissal(self):
+        """Keep activation changes from arming the outside-click marker.
+
+        The prewarm shows an unpinned popup off-screen with
+        ``WA_ShowWithoutActivating``; Qt's resulting activation change would
+        otherwise read as a user dismissal and swallow the next tray click.
+        """
+        previous = self._outside_dismissal_suspended
+        self._outside_dismissal_suspended = True
+        try:
+            yield
+        finally:
+            self._outside_dismissal_suspended = previous
+
     def _dismisses_when_unpinned(self) -> bool:
         """Whether this window is currently an unpinned popup."""
-        return self.CLOSE_ON_OUTSIDE_CLICK_WHEN_UNPINNED and not self._always_on_top
+        return (self.CLOSE_ON_OUTSIDE_CLICK_WHEN_UNPINNED
+                and not self._always_on_top
+                and not self._outside_dismissal_suspended)
 
     def is_covered_by_another_program(self) -> bool:
         """Whether another program's ordinary window sits above this one.

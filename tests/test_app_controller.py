@@ -2927,6 +2927,20 @@ def test_prewarm_runs_when_calendar_is_hidden(tray, qtbot):
     assert not tray.calendar_widget.isVisible()  # parked off-screen again
 
 
+def test_prewarm_does_not_swallow_the_next_tray_click(tray, monkeypatch):
+    """The off-screen warm-up show is not a user dismissal: its activation
+    change must not arm the tray-click marker and consume the first click."""
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    tray._prewarm_calendar()
+    shown = []
+    monkeypatch.setattr(tray, "show_calendar", lambda: shown.append(1))
+
+    tray.on_tray_icon_activated(QSystemTrayIcon.ActivationReason.Trigger)
+
+    assert shown == [1]
+
+
 def test_prewarm_waits_while_one_of_our_windows_holds_the_keyboard(tray, qtbot):
     """The prewarm shows the hidden popup so its first open is cheap, and that
     show takes the keyboard (the popup's showEvent seats the date view). A

@@ -91,12 +91,16 @@ def test_every_bundled_asset_is_added_with_its_destination(tmp_path):
 
     datas = _all_options(command, "--add-data")
     destinations = sorted(entry.split(";")[1] for entry in datas)
-    assert destinations == [
+    # A bundled file may land at the tree root - the third-party notices do,
+    # so their destination is "." rather than one of the asset folders. The
+    # folders are the fixed part of the list; the root entry is not one.
+    assert [d for d in destinations if d != "."] == [
         "assets/data/",
         "assets/fonts/",
         "assets/images/",
         "assets/images/icons/",
     ]
+    assert destinations.count(".") <= 1
     # Sources are absolute, so the command does not depend on the cwd.
     for entry in datas:
         source = entry.split(";")[0]
