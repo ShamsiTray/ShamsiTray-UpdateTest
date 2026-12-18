@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.27",
-  "notes": "### Changed\n\n- Same content as 1.4.26, released as the update target for a 1.4.26 copy so the update offer, download and apply can be retested end to end.\n\n### Testing this pair\n\n- This release is the update source for a 1.4.26 copy (installed or portable).\r\n",
+  "tag": "v1.4.28",
+  "notes": "### Changed\n\n- Same content as 1.4.27 plus two fixes: ordinary confirmation prompts ignore stray Space/Return/Enter keys, and the Start Menu now holds one app shortcut directly in Programs with no uninstaller shortcut.\n\n### Testing this pair\n\n- This release is the update source for a 1.4.27 copy (installed or portable).\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.27.zip",
-      "size": 51996360,
-      "sha256": "3d70c54fd1cecc395ca50cf52f0f4c0e3de93e8a761f8e0aa4351a6efcb317e0"
+      "name": "ShamsiTrayPortable-1.4.28.zip",
+      "size": 51997252,
+      "sha256": "ddca53ab1b78fe329a287eb2916f698de1f59dd479cb347393e83a8b1340005a"
     },
     {
-      "name": "ShamsiTraySetup-1.4.27.exe",
-      "size": 30684247,
-      "sha256": "248ac03aa8522ddbee00b1c804bb2c4b99812c9b2e6c2367a68e6dd1f8ee89df"
+      "name": "ShamsiTraySetup-1.4.28.exe",
+      "size": 30681691,
+      "sha256": "707ee5fd6a7dcde5c5a2eb79d31e4a5a17e63a9690a88d3329634f9e4358e0b9"
     }
   ]
 }
