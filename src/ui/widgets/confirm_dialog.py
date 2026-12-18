@@ -38,10 +38,17 @@ from PySide6.QtWidgets import QApplication, QDialog
 
 from config import APP_CONFIG
 from ui.widgets.confirm_card import EVENT_PREVIEW_MARGIN_PX, ConfirmCard
-from utils.ui_helpers import FramelessDragMixin, HoverDriverMixin
+from utils.ui_helpers import FramelessDragMixin, HoverDriverMixin, arm_keyboard_focus
 
 
 _DIALOG_WRAPPERS: List["ConfirmDialog"] = []
+
+# A bare arrow enters the button row from the neutral seat; any of these means
+# the user asked for a shortcut, so the key keeps its own owner.
+_ARROW_SHORTCUT_MODIFIERS = (Qt.KeyboardModifier.ShiftModifier
+                             | Qt.KeyboardModifier.ControlModifier
+                             | Qt.KeyboardModifier.AltModifier
+                             | Qt.KeyboardModifier.MetaModifier)
 
 
 def pin_dialog_wrappers(*dialogs: "ConfirmDialog") -> None:
@@ -124,6 +131,9 @@ class ConfirmDialog(HoverDriverMixin, FramelessDragMixin, ConfirmCard, QDialog):
         self.setWindowTitle(title)
         if APP_CONFIG.ICON_PATH.exists():
             self.setWindowIcon(QIcon(str(APP_CONFIG.ICON_PATH)))
+        # Records the neutral seat below, so an arrow can find its way into
+        # the button row from it.
+        self._neutral_seat = False
         if danger and actions is None:
             # The user opened this card on purpose (the Delete key, a row's
             # trash action), so Enter is their yes. Cancel keeps Esc and the
@@ -131,6 +141,37 @@ class ConfirmDialog(HoverDriverMixin, FramelessDragMixin, ConfirmCard, QDialog):
             self.confirm_button.setDefault(True)
             self.cancel_button.setDefault(False)
             self.confirm_button.setFocus(Qt.FocusReason.OtherFocusReason)
+        elif not danger:
+            # Update offers and other ordinary asks appear on their own -
+            # often while the user is typing in another program. Give the
+            # dialog itself the initial seat and take the buttons out of
+            # Qt's auto-default chain, so a stray Space/Return/Enter cannot
+            # accept the ask; Tab still walks to the buttons, and Enter or
+            # Space on a focused button still activates it (FocusRingButton).
+            for button in self.buttons:
+                button.setAutoDefault(False)
+                button.setDefault(False)
+            self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
+            self._neutral_seat = True
+
+    def keyPressEvent(self, event):
+        # The neutral seat has no place in the button row, so a bare arrow
+        # enters the row from the side it points at: Left lands on the row's
+        # leftmost action, Right on its rightmost. From there the card's own
+        # row walk takes over.
+        if (self._neutral_seat
+                and QApplication.focusWidget() is self
+                and not event.modifiers() & _ARROW_SHORTCUT_MODIFIERS
+                and event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right)):
+            line = [button for button in reversed(self.buttons)
+                    if button.isVisible() and button.isEnabled()]
+            if line:
+                arm_keyboard_focus(line[0] if event.key() == Qt.Key.Key_Left
+                                   else line[-1])
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def _finish_choice(self, kind: str) -> None:
         """Close the dialog, remembering which action was clicked.

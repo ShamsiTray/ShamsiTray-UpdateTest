@@ -116,6 +116,92 @@ def test_danger_confirmation_escape_still_declines(qtbot):
     assert dialog.result() == dialog.DialogCode.Rejected
 
 
+def _ordinary_update_dialog():
+    """The update offer's shape: a three-way ask that appears on its own."""
+    return ConfirmDialog(None, "بروزرسانی", "نسخه جدید آماده است",
+                         danger=False,
+                         actions=[("دانلود", "accent"),
+                                  ("نادیده گرفتن", "ghost"),
+                                  ("یادآوری بعداً", "ghost")])
+
+
+@pytest.mark.parametrize("key", [Qt.Key.Key_Space, Qt.Key.Key_Return,
+                                 Qt.Key.Key_Enter])
+def test_ordinary_confirmation_ignores_stray_keys(qtbot, key):
+    """An ordinary ask can land while the user is typing in another program,
+    so a stray Space/Return/Enter must not accept it. The dialog itself holds
+    the seat and none of its actions is Qt's auto-default."""
+    dialog = _ordinary_update_dialog()
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.setActiveWindow(dialog)
+    assert QApplication.focusWidget() is dialog
+    assert all(not button.autoDefault() and not button.isDefault()
+               for button in dialog.buttons)
+
+    QTest.keyClick(QApplication.focusWidget(), key)
+
+    assert dialog.choice is None
+    assert dialog.isVisible()
+    assert dialog.result() == dialog.DialogCode.Rejected
+
+
+def test_ordinary_confirmation_escape_still_declines(qtbot):
+    dialog = _ordinary_update_dialog()
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.setActiveWindow(dialog)
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    assert dialog.result() == dialog.DialogCode.Rejected
+    assert dialog.choice is None
+
+
+def test_ordinary_confirmation_tab_reaches_an_action(qtbot):
+    """The neutral seat costs nothing: Tab walks into the button row, and a
+    focused action still answers Enter."""
+    dialog = _ordinary_update_dialog()
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.setActiveWindow(dialog)
+
+    QTest.keyClick(dialog, Qt.Key.Key_Tab)
+    focused = QApplication.focusWidget()
+    assert focused in dialog.buttons
+
+    QTest.keyClick(focused, Qt.Key.Key_Return)
+    assert dialog.choice is not None
+    assert not dialog.isVisible()
+
+
+@pytest.mark.parametrize("key,index", [(Qt.Key.Key_Left, -1),
+                                        (Qt.Key.Key_Right, 0)])
+def test_ordinary_confirmation_arrow_enters_the_button_row(qtbot, key, index):
+    """The neutral seat keeps the prompt's arrow walk: a bare Left/Right lands
+    on the row's left/right end, and the buttons' own row walk takes over."""
+    dialog = _ordinary_update_dialog()
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.setActiveWindow(dialog)
+    assert QApplication.focusWidget() is dialog
+
+    QTest.keyClick(dialog, key)
+
+    assert QApplication.focusWidget() is dialog.buttons[index]
+    assert dialog.choice is None
+    assert dialog.isVisible()
+
+
+def test_ordinary_confirmation_mouse_click_still_applies(qtbot):
+    dialog = ConfirmDialog(None, "بروزرسانی", "نسخه جدید آماده است",
+                           confirm_text="باشه", danger=False)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.setActiveWindow(dialog)
+    QTest.mouseClick(dialog.confirm_button, Qt.MouseButton.LeftButton)
+    assert dialog.choice == "باشه"
+    assert dialog.result() == dialog.DialogCode.Accepted
+
+
 def test_manager_delete_dialog_enter_agrees(tray, qtbot):
     """The manager's delete ask answers Enter, like the calendar's card."""
     key = make_event_key(jdatetime.date.today())
