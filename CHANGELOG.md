@@ -15,6 +15,16 @@ falls back to GitHub's generated notes. Keep the heading shape:
     ## [X.Y.Z] - YYYY-MM-DD
 -->
 
+## [1.4.28] - 2026-12-18
+
+### Changed
+
+- Same content as 1.4.27 plus two fixes: ordinary confirmation prompts ignore stray Space/Return/Enter keys, and the Start Menu now holds one app shortcut directly in Programs with no uninstaller shortcut.
+
+### Testing this pair
+
+- This release is the update source for a 1.4.27 copy (installed or portable).
+
 ## [Unreleased]
 
 ### Added
