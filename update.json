@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.29",
-  "notes": "### Changed\n\n- Updated with the latest upstream fixes: reminder snooze targeting and custom-time undo, the calendar opening on today and starting unpinned, update recovery, resume and portable cleanup hardening, and safer release publishing.\n\n### Testing this pair\n\n- This release is the baseline for a 1.4.29 to 1.4.30 update test: install it (or unpack the portable bundle), then take the update offer once 1.4.30 is published.\r\n",
+  "tag": "v1.4.30",
+  "notes": "### Changed\n\n- Same content as 1.4.29, released as the update target for a 1.4.29 copy so the update offer, download and apply can be retested end to end.\n\n### Testing this pair\n\n- This release is the update source for a 1.4.29 copy (installed or portable).\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.29.zip",
-      "size": 52082070,
-      "sha256": "5b14efdf08904aebc889d8d21dbaac43b7e91eb7229f16ba0695a1e62d35d818"
+      "name": "ShamsiTrayPortable-1.4.30.zip",
+      "size": 52080505,
+      "sha256": "ddeb81f3aeaf7781a41182dd1a813bc2ebca96207a85c27e4d331d1c3f19992e"
     },
     {
-      "name": "ShamsiTraySetup-1.4.29.exe",
-      "size": 30738564,
-      "sha256": "ae458efea50d816acdc7d6ca2a6ac1bfced27f90164f025877b668ddccd9316c"
+      "name": "ShamsiTraySetup-1.4.30.exe",
+      "size": 30729558,
+      "sha256": "7838cbedbd71a2250037b20ee2786e32cd766c618d8311b107b38ff1b9e3d382"
     }
   ]
 }
