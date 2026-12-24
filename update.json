@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.28",
-  "notes": "### Changed\n\n- Same content as 1.4.27 plus two fixes: ordinary confirmation prompts ignore stray Space/Return/Enter keys, and the Start Menu now holds one app shortcut directly in Programs with no uninstaller shortcut.\n\n### Testing this pair\n\n- This release is the update source for a 1.4.27 copy (installed or portable).\r\n",
+  "tag": "v1.4.29",
+  "notes": "### Changed\n\n- Updated with the latest upstream fixes: reminder snooze targeting and custom-time undo, the calendar opening on today and starting unpinned, update recovery, resume and portable cleanup hardening, and safer release publishing.\n\n### Testing this pair\n\n- This release is the baseline for a 1.4.29 to 1.4.30 update test: install it (or unpack the portable bundle), then take the update offer once 1.4.30 is published.\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.28.zip",
-      "size": 51997252,
-      "sha256": "ddca53ab1b78fe329a287eb2916f698de1f59dd479cb347393e83a8b1340005a"
+      "name": "ShamsiTrayPortable-1.4.29.zip",
+      "size": 52082070,
+      "sha256": "5b14efdf08904aebc889d8d21dbaac43b7e91eb7229f16ba0695a1e62d35d818"
     },
     {
-      "name": "ShamsiTraySetup-1.4.28.exe",
-      "size": 30681691,
-      "sha256": "707ee5fd6a7dcde5c5a2eb79d31e4a5a17e63a9690a88d3329634f9e4358e0b9"
+      "name": "ShamsiTraySetup-1.4.29.exe",
+      "size": 30738564,
+      "sha256": "ae458efea50d816acdc7d6ca2a6ac1bfced27f90164f025877b668ddccd9316c"
     }
   ]
 }
