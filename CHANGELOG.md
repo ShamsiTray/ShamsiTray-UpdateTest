@@ -15,16 +15,6 @@ falls back to GitHub's generated notes. Keep the heading shape:
     ## [X.Y.Z] - YYYY-MM-DD
 -->
 
-## [1.4.28] - 2026-12-18
-
-### Changed
-
-- Same content as 1.4.27 plus two fixes: ordinary confirmation prompts ignore stray Space/Return/Enter keys, and the Start Menu now holds one app shortcut directly in Programs with no uninstaller shortcut.
-
-### Testing this pair
-
-- This release is the update source for a 1.4.27 copy (installed or portable).
-
 ## [Unreleased]
 
 ### Added
@@ -60,6 +50,7 @@ falls back to GitHub's generated notes. Keep the heading shape:
 - Windows and dialogs open on the tray icon's monitor and remember their size on small screens and high display scaling.
 - The theme follows Windows' light/dark switch instantly, including the tray icon, open menus and active reminders.
 - The Setup uses the app's logo, and upgrading closes the running copy cleanly.
+- The Start Menu now holds one app shortcut directly in Programs, with no folder to open first and no uninstaller shortcut.
 
 ### Fixed
 
@@ -78,6 +69,16 @@ falls back to GitHub's generated notes. Keep the heading shape:
 - Installer fixes: silent uninstall no longer crashes, uninstalling only removes files the installer added, and upgrading or uninstalling only closes the copy in the selected folder.
 - Dragging frameless windows keeps working when the pointer leaves them, and closing the tutorial with Alt+F4 no longer causes glitches.
 - The tray icon's day number is easier to read on two-digit days, and wide dates are no longer clipped.
+
+## [1.4.28] - 2026-12-18
+
+### Changed
+
+- Same content as 1.4.27 plus two fixes: ordinary confirmation prompts ignore stray Space/Return/Enter keys, and the Start Menu now holds one app shortcut directly in Programs with no uninstaller shortcut.
+
+### Testing this pair
+
+- This release is the update source for a 1.4.27 copy (installed or portable).
 
 ## [1.4.27] - 2026-12-17
 

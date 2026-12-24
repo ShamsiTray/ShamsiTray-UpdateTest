@@ -169,14 +169,40 @@ def _day_cell(qtbot):
 
 
 def test_ctrl_c_opens_the_day_menu_on_its_copy_rows(qtbot, monkeypatch):
-    """Ctrl+C takes the day's date with the user: one keystroke, the menu
-    already standing on its copy rows."""
+    """Ctrl+C takes the day's date with the user: one keystroke, the real day
+    menu opens on its copy submenu, and the cell's keyboard ring survives the
+    popup focus restore (PopupFocusReason clears it)."""
     cell = _day_cell(qtbot)
-    asks = []
-    monkeypatch.setattr(cell, "_show_day_menu",
-                        lambda event, **kwargs: asks.append(kwargs))
+    cell.activateWindow()
+    cell.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    seen = []
+
+    class CapturingExecMenu(_StubExecMenu):
+        def exec(self, *args, **kwargs):
+            seen.append((self, cell._deferred_submenu))
+            self.popup(QPoint(0, 0))
+            QTest.qWait(0)
+            copy_menu = _copy_title_action(self).menu()
+            opened.append((copy_menu.isVisible(),
+                           copy_menu.geometry().isValid()))
+            self.close()
+            # Qt restores focus to the cell with PopupFocusReason when the
+            # menu closes; the mixin excludes that reason from the ring.
+            cell.clearFocus()
+            cell.setFocus(Qt.FocusReason.PopupFocusReason)
+            return None
+
+    monkeypatch.setattr(_day_cell_module, "CenteredTextMenu", CapturingExecMenu)
+    opened = []
     QTest.keyClick(cell, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
-    assert asks == [{"open_submenu": "copy"}]
+    assert len(seen) == 1
+    menu, deferred = seen[0]
+    assert deferred is not None and deferred[0] is menu
+    assert deferred[1] is _copy_title_action(menu).menu()
+    assert opened == [(True, True)]
+    assert cell.hasFocus()
+    assert cell._keyboard_focused is True
 
 
 def test_ctrl_d_opens_the_distance_notice(qtbot):
@@ -203,18 +229,26 @@ def test_plain_letters_are_left_alone(qtbot, monkeypatch):
     assert distances == []
 
 
-def test_context_menu_add_action_emits_after_menu_closes(qtbot, cell, monkeypatch):
-    """The full right-click flow, with exec stubbed out (offscreen)."""
-    monkeypatch.setattr(_day_cell_module, "CenteredTextMenu", _StubExecMenu)
-    cell.setText("۵")  # a non-empty label is required too
-    add_requested, remove_requested = [], []
-    cell.add_event_requested.connect(lambda j: add_requested.append(j))
-    cell.remove_event_requested.connect(lambda j: remove_requested.append(j))
+def test_context_menu_add_action_emits_after_menu_closes(qtbot, cell, open_menu):
+    """The full right-click flow, with exec stubbed out (offscreen).
 
-    event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, QPoint(5, 5),
-                              cell.mapToGlobal(QPoint(5, 5)))
-    cell.contextMenuEvent(event)
+    The add row is the add editor's opener, so activating it must emit the
+    cell's date - deferred through the 50ms after-close timer, never
+    synchronously."""
+    cell.setText("۵")  # a non-empty label is required too
+    menu = open_menu(cell)
     assert cell._context_menu_open is False  # reset after exec returns
+
+    add_widget = next(a.defaultWidget() for a in menu.actions()
+                      if getattr(a, "defaultWidget", lambda: None)() is not None
+                      and hasattr(a.defaultWidget(), "label")
+                      and a.defaultWidget().label.text() == "افزودن رویداد")
+    received = []
+    cell.add_event_requested.connect(lambda j: received.append(j))
+    with qtbot.waitSignal(cell.add_event_requested, timeout=2000) as blocker:
+        add_widget.triggered.emit()
+        assert received == []  # deferred: must not emit synchronously
+    assert blocker.args == [cell.jalali_date]
 
 
 def test_context_menu_without_user_event_offers_only_adding(qtbot, cell, open_menu):

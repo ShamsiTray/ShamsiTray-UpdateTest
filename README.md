@@ -4,7 +4,7 @@
 </div>
 
 <div align="center">
-    <img src="assets/images/icons/logo.png" width="128px" height="128px"/>
+  <img src="https://raw.githubusercontent.com/ShamsiTray/ShamsiTray/main/assets/images/icons/logo.png" width="128" height="128" />
 </div>
 
 <h1 align="center">
@@ -25,15 +25,8 @@ ShamsiTray is a lightweight Persian (Jalali/Shamsi) calendar app for Windows tha
 </div>
 
 ## 🖼️ Pictures
-<div align="center">
-  <p>
-    <img src="assets/images/screenshots/tray-open.png" width="207" alt="Calendar popup" title="Calendar popup" />
-    <img src="assets/images/screenshots/date-converter.png" width="271" alt="Date converter" title="Date converter" />
-    <img src="assets/images/screenshots/event-manager.png" width="319" alt="Event manager" title="Event manager" />
-  </p>
-</div>
-
-**More [Screenshots 📸](SCREENSHOTS.md)**
+<img src="https://github.com/user-attachments/assets/16873e50-b1f1-4cae-8ccb-2407847159a8" width="320" />
+<img src="https://github.com/user-attachments/assets/f7a33070-9abc-4ff7-88c8-b08f57b78770" width="500" />
 
 ## ✨ Features
 
@@ -43,8 +36,7 @@ ShamsiTray is a lightweight Persian (Jalali/Shamsi) calendar app for Windows tha
 - Includes a simple Shamsi(Jalali)–Gregorian date converter.
 - Measures the distance between two arbitrary dates («فاصله دو تاریخ»), showing the total in days, a year/month/day breakdown when it says more, and which date is the first and which the second.
 - Allows adding events with options for yearly/monthly recurrence, automatic deletion after the event date passes, and full edit/delete support.
-- Optional per-event reminders («یادآوری»): pick a lead on the chip row («همان روز | ۱ روز | ۲ روز | ۱ هفته» — picking «…» turns that chip into the value and opens a stepper below the chips for any lead up to 30 days before: hold the −/+ buttons to travel faster, or type the number and press Enter) and a clock time on the segmented field (two digit cells — typing fills the cell and jumps to the next, or step a cell with ↑/↓ or the wheel, or take the time from the «صبح ۰۸:۰۰ · ظهر ۱۲:۰۰ · عصر ۱۸:۰۰» presets); a popup card fires at the tray when the time comes, with a live countdown, a «Show in calendar» jump and per-row or all-at-once acknowledgment. Its sound follows its visibility: while the calendar popup covers the card the ping waits, and it plays once when the popup closes and the card comes back in front. Each row can also be snoozed («بعداً») for ten minutes, an hour, or until tomorrow at the reminder's own time; snooze options that would land past the event's own day are hidden, since such a snooze could never surface again. Snoozing answers on the card with «تا … به تعویق افتاد» - the real resurface time, «فردا» naming the day - and a «بازگردانی» link lifts the deferral and brings the row back at once; when it was the last row, the card holds for the confirmation, then closes. «هر روز یادآوری کن» turns a reminder with a lead into a daily chain that fires every morning from the lead through the event day, each day acknowledged on its own - on a chain row, «فردا» acknowledges it, since tomorrow's own reminder is already coming. On a monthly or yearly event no lead ever leaves the picker, even when this round's fire date has already passed: the reminder simply arms for the next round, and the summary dates that fire with «(دوره بعد)». Repeated reminders remember what you last used.
-- Provides an Event Manager window to search, filter, edit, delete, import and export all events at once. Each row counts its days in a muted counter after the date («امروز/فردا/N روز دیگر» toward the event, «N روز پیش» behind a past one, recurring events counting to their next round) - on a narrow window the counter is the one thing that elides, never the date or the reminder chip.
+- Provides an Event Manager window to search, filter, edit, delete, import and export all events at once.
 - Provides a Holiday Viewer window to browse official holidays year by year.
 - Checks for new app releases automatically (downloads and sha256-verifies the installer) and keeps the local holiday data up to date.
 - Provides a “Go to Date” option.
@@ -63,17 +55,8 @@ ShamsiTray is a lightweight Persian (Jalali/Shamsi) calendar app for Windows tha
 - Hover the mouse on the tray icon for the details tooltip.
 - Hover the mouse on the days with holiday/event in the calendar popup to see the details.
 - Right-clicking on a Date in the calendar popup allows you to add/edit and remove events.
-- Tick «یادآوری» in the event editor to be reminded before an event: pick the lead chips and the clock cells (or one of the «صبح/ظهر/عصر» presets), and a live line names the fire («یادآوری: …»; the «هر روز» chain names the span it still covers). In the calendar's compact editor the reminder settings open in a sub-page; in the event manager they sit in labeled rows. The reminder popup stays up until you dismiss it or snooze it for later; the event manager marks reminded events with a bell. A lone digit in a clock cell completes to «۰۱» on Enter, Tab or when you leave the clock, and Enter steps to the next cell instead of saving.
 - Right-clicking on the year at the top of the calendar popup allows you to use the feature "Go To Date".
 - Left-clicking on the results in the date converter window copies them.
-
-## 💿 Portable flavor
-
-Every release also ships a portable zip (`ShamsiTrayPortable-<version>.zip`) beside the installer. Unpack it anywhere — a USB stick works — and run `ShamsiTray.exe`. A portable copy keeps its settings, events and holiday data in a `Data` folder right beside the exe, so the whole folder travels together.
-
-Portable copies update themselves too: the app downloads the new release zip and the bundled `updater.exe` verifies and swaps the folder in place; your data and settings ride along. The previous version stays next to it as `<folder>.old` for a manual rollback, until the next update replaces it.
-
-If an update is ever interrupted mid-swap (power loss, a USB stick pulled out), the folder can be left with `ShamsiTray.old` beside it and no `Data` folder. Starting the app repairs the usual case on its own — it moves your `Data` back out of `ShamsiTray.old` and tells you, and `ShamsiTray.old` stays there as the previous version until you inspect or delete it. In the worst layout, where the `ShamsiTray` folder itself is gone and only `ShamsiTray.old` remains, restore by hand: rename `ShamsiTray.old` back to `ShamsiTray` and start it.
 
 ## 📝 Notes
 The concept of this app was inspired by the software [LeoMoon JalaliTray](https://leomoon.com/downloads/desktop-apps/leomoon-jalalitray/), but I found it lacking in features, so I kept adding more until I ended up with **ShamsiTray**. The calendar popup UI was inspired by [Widgetify](https://widgetify.ir/).

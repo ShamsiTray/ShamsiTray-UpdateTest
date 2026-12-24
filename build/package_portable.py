@@ -91,6 +91,7 @@ BUNDLED_ASSET_INPUTS = (
     "assets/data/holidays.json",
     "assets/images/icons/icon.ico",
     "assets/images/welcome.gif",
+    "THIRD-PARTY-NOTICES.txt",
 )
 
 # Not freeze inputs: the test suite's bytecode lands here fresh on every
@@ -172,10 +173,20 @@ def gate_app_tree(dist: Path, version: str) -> None:
     _check_tree_freshness(dist)
 
 
+def _resolved_path(path: Path) -> Path:
+    """Absolute real path, following aliases, junctions and symlinks."""
+    return Path(os.path.abspath(path)).resolve()
+
+
 def _same_path(left: Path, right: Path) -> bool:
-    """Two spellings of one folder (relative/absolute, case, trailing slash)."""
-    return (os.path.normcase(os.path.abspath(left))
-            == os.path.normcase(os.path.abspath(right)))
+    """Two spellings of one folder (relative/absolute, case, alias, slash)."""
+    return (os.path.normcase(str(_resolved_path(left)))
+            == os.path.normcase(str(_resolved_path(right))))
+
+
+def _is_within(child: str, parent: str) -> bool:
+    return (child == parent
+            or child.startswith(parent.rstrip("\\/") + os.sep))
 
 
 def _count_files(tree: Path) -> int:
@@ -218,6 +229,14 @@ def refresh_packaging_tree(source: Path, target: Path,
     """
     if _same_path(source, target):
         return
+    resolved_source = os.path.normcase(str(_resolved_path(source)))
+    resolved_target = os.path.normcase(str(_resolved_path(target)))
+    if (_is_within(resolved_source, resolved_target)
+            or _is_within(resolved_target, resolved_source)):
+        raise PackagingError(
+            f"the freeze ({source}) and the packaging folder ({target}) "
+            "overlap - one cannot be copied from inside the folder the "
+            "refresh replaces; move one of them out of the other")
     if not source.is_dir():
         raise PackagingError(
             f"the freeze to refresh from was not found: {source} - freeze "
@@ -248,11 +267,13 @@ def freeze_candidates(source: Optional[Path] = None) -> Tuple[Path, ...]:
     root = source.parent.parent
     stem = source.name
     return (
+        # freeze_app.py writes output/ShamsiTray directly, so it is the
+        # current release step's tree and outranks any stale legacy copy.
+        root / "output" / stem,
         source,
         root / "build" / "dist" / stem,
         root / "build" / stem,
         root / "build" / "output" / stem,
-        root / "output" / stem,
     )
 
 
@@ -426,6 +447,15 @@ def _verify_bundle_contract(zip_path: Path) -> None:
     except (OSError, zipfile.BadZipFile, UnicodeDecodeError,
             pc.ManifestError) as e:
         raise PackagingError(f"the finished bundle does not open ({e})")
+
+    if len(names) > pc.MAX_ZIP_ENTRIES:
+        raise PackagingError(
+            f"the bundle holds {len(names)} entries, more than the "
+            f"updater's {pc.MAX_ZIP_ENTRIES}-entry limit")
+    conflict = pc.find_path_conflicts(names)
+    if conflict is not None:
+        raise PackagingError(
+            f"the bundle carries conflicting paths: {conflict}")
 
     if pc.PORTABLE_MARKER_FILE not in names:
         raise PackagingError(

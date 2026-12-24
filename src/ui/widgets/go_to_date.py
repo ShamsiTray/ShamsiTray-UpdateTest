@@ -145,7 +145,7 @@ class GoToDateWindow(YearRangeValidationMixin, QWidget):
         self.cancel_button = FocusRingButton("لغو")
         button_layout.addWidget(self.confirm_button)
         button_layout.addWidget(self.cancel_button)
-        # One visual line (ui/widgets/arrow_navigation.py): the confirm is added first
+        # One visual line: the confirm is added first
         # and so sits on the right under RTL, making the left-to-right walk
         # «لغو» · «تأیید». The year field and the month combo keep their own
         # caret and list keys and are in no line.

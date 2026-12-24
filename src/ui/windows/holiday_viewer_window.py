@@ -216,7 +216,7 @@ class HolidayViewerWindow(BaseFramelessWindow):
             self.add_keyboard_shortcut(sequence, self._go_to_next_year)
 
     def _install_arrow_maps(self) -> None:
-        """The caption bar is the header row (ui/widgets/arrow_navigation.py): one line,
+        """The caption bar is the header row: one line,
         left to right «سال بعد» · «سال قبل» · minimize · close. The year combo
         physically sits between the two stepper buttons but owns its own list
         keys, so it is in no line and «سال بعد» → «سال قبل» steps straight
@@ -585,7 +585,9 @@ class HolidayViewerWindow(BaseFramelessWindow):
             f"QPushButton:hover {{ border-color: {palette['ACCENT_COLOR']}; color: {palette['ACCENT_COLOR']}; }}"
             f"QPushButton:pressed {{ background-color: {palette['HOVER_BG']}; }}"
             f"QPushButton:disabled {{ background-color: transparent; color: {palette['GREY_COLOR']}; border-color: {palette['CALENDAR_BORDER_COLOR']}; }}"
-            + keyboard_focus_ring_css("QPushButton", palette))
+            + keyboard_focus_ring_css("QPushButton", palette,
+                                      fill=palette["INPUT_BG_COLOR"],
+                                      ground=palette["BACKGROUND_COLOR"]))
         for button in (self.prev_year_btn, self.next_year_btn):
             button.setStyleSheet(nav_style)
             button.setFixedSize(32, 36)

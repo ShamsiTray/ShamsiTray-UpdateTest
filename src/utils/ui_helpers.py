@@ -13,8 +13,8 @@ from typing import Optional
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractScrollArea,
-                               QApplication, QComboBox, QPushButton,
-                               QScrollArea, QStyle, QStyleOptionComboBox,
+                               QApplication, QComboBox,
+                               QPushButton, QScrollArea, QStyle, QStyleOptionComboBox,
                                QStylePainter, QWidget)
 
 from config import APP_CONFIG

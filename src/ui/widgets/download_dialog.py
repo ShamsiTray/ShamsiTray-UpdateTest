@@ -444,7 +444,7 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
         button_row.addWidget(self.cancel_button)
         button_row.addStretch()
         main_layout.addLayout(button_row)
-        # The pair is one visual line (ui/widgets/arrow_navigation.py); the first-added
+        # The pair is one visual line; the first-added
         # button is the RTL right edge, so the left-to-right walk is the add
         # order reversed.
         install_arrow_rows(self, [ArrowRow(self.cancel_button, self.hide_button)])
@@ -512,10 +512,10 @@ class DownloadUpdateDialog(HoverDriverMixin, FramelessDragMixin, QDialog):
         by hiding this card and parking the tray-corner bubble, which is the
         way back. Esc staying a plain revert (as in every other dialog) is why
         it asks to hide rather than to close: a download is not a question the
-        card's Esc is entitled to answer.
+        card's Esc is entitled to answer. Hiding is the controller's decision
+        alone - when no bubble can be placed the card must stay visible.
         """
         self.hide_requested.emit()
-        super().reject()
 
     def closeEvent(self, event):
         """Alt+F4 is the deliberate close of a download window: it aborts.

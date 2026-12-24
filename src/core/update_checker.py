@@ -43,6 +43,7 @@ from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequ
 
 import portable_common as pc
 from config import APP_CONFIG
+from portable_common import normalize_version
 from utils import holiday_io
 from utils.logger import setup_logging
 
@@ -479,6 +480,26 @@ def _same_version(first: str, second: str) -> bool:
             == right + (0,) * (width - len(right)))
 
 
+def _pending_installer(settings) -> Tuple[str, str]:
+    path_value = str(settings.value(
+        APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY, "") or "")
+    target = str(settings.value(
+        APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "") or "")
+    return path_value, target
+
+
+def pending_installer_matches(settings, running_version: str) -> bool:
+    """Whether the store still holds an installer whose target this boot runs.
+
+    A failed cleanup keeps the pending pair for a later boot; the generic
+    version-change notice must stay quiet meanwhile, or the update would be
+    announced twice once the cleanup path finally proves it.
+    """
+    path_value, target = _pending_installer(settings)
+    return bool(path_value and target
+                and _same_version(running_version, target))
+
+
 def clear_applied_installer(settings, running_version: str) -> str:
     """Remove the setup file a completed install was run from, and forget it.
 
@@ -499,10 +520,7 @@ def clear_applied_installer(settings, running_version: str) -> str:
     what lets the boot announce the completed update, which is something an
     installed copy never says otherwise.
     """
-    path_value = str(settings.value(
-        APP_CONFIG.PENDING_INSTALLER_PATH_SETTING_KEY, "") or "")
-    target = str(settings.value(
-        APP_CONFIG.PENDING_INSTALLER_TARGET_SETTING_KEY, "") or "")
+    path_value, target = _pending_installer(settings)
     if not path_value or not target:
         return ""
     if not _same_version(running_version, target):
@@ -627,6 +645,16 @@ def _asset_flavor_shape() -> Tuple[str, str]:
     return INSTALLER_ASSET_PREFIX, INSTALLER_ASSET_SUFFIX
 
 
+def _version_tokens(name: str) -> Tuple[str, ...]:
+    """Normalized dotted version tokens present in an asset name."""
+    tokens = []
+    for match in re.findall(r"\d+(?:\.\d+)+", name):
+        normalized = normalize_version(match)
+        if normalized is not None:
+            tokens.append(normalized)
+    return tuple(tokens)
+
+
 def _find_update_asset(payload: dict, prefix: str, suffix: str) -> Optional[dict]:
     """The release asset named by the given shape, or None."""
     candidates = []
@@ -634,15 +662,36 @@ def _find_update_asset(payload: dict, prefix: str, suffix: str) -> Optional[dict
         name = str(asset.get('name', ''))
         if name.startswith(prefix) and name.endswith(suffix):
             candidates.append(asset)
-    if len(candidates) <= 1:
-        return candidates[0] if candidates else None
+    if not candidates:
+        return None
     # A release can carry more than one matching asset (re-upload, legacy
-    # naming). Prefer the one carrying the release's own version tag so a
-    # stale sibling asset is never offered by accident.
-    tag = str(payload.get('tag_name', '')).lstrip('vV ')
-    if tag:
+    # naming), and a candidate that explicitly names a different version is
+    # never this release's asset - the updater would refuse its executable's
+    # version. Names with no version token stay eligible; the match is a
+    # complete version token, so v1.4.1 never selects v1.4.10.
+    tag = str(payload.get('tag_name', '')).strip().lstrip('vV ')
+    release_tokens = _version_tokens(tag) if tag else ()
+    release_version = release_tokens[0] if release_tokens else None
+    if release_version is not None:
+        compatible = []
         for asset in candidates:
-            if tag in str(asset.get('name', '')):
+            name = str(asset.get('name', ''))
+            tokens = _version_tokens(name)
+            if not tokens or release_version in tokens:
+                compatible.append(asset)
+        if not compatible:
+            return None
+        candidates = compatible
+    if tag:
+        canonical = f"{prefix}-{tag}{suffix}"
+        for asset in candidates:
+            name = str(asset.get('name', ''))
+            if name == canonical:
+                return asset
+    if release_version is not None:
+        for asset in candidates:
+            name = str(asset.get('name', ''))
+            if release_version in _version_tokens(name):
                 return asset
     return candidates[0]
 
@@ -825,10 +874,15 @@ class UpdateCache:
         if not trimmed:
             self.clear_answer()
             return
-        self._write(APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY, str(etag))
+        # Invalidate the stored validator BEFORE replacing its body: each
+        # write is a separate flush, and an interrupted one must leave either
+        # a matching pair or no usable ETag - never a new ETag over the old
+        # answer, which a 304 could keep re-serving until upstream changed it.
+        self._write(APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY, "")
         self._write(APP_CONFIG.UPDATE_RELEASE_ANSWER_SETTING_KEY,
                     json.dumps(trimmed, ensure_ascii=False))
         self._write(APP_CONFIG.UPDATE_RELEASE_SOURCE_SETTING_KEY, str(source))
+        self._write(APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY, str(etag))
 
     def clear_answer(self) -> None:
         # Any of the three keys means there is something to forget: an answer
@@ -863,7 +917,7 @@ class UpdateChecker(QObject):
     # reported separately or falsely.
     round_finished = Signal(str, str)
     download_progress = Signal(int, int)  # received bytes, total bytes (-1 if unknown)
-    update_downloaded = Signal(str, str)  # verified local file path, version
+    update_downloaded = Signal(str, str, str)  # verified local file path, version, release sha256
     download_failed = Signal(str)
 
     def __init__(self, current_data_version: int = 0, parent=None, cache=None):
@@ -1286,7 +1340,13 @@ class UpdateChecker(QObject):
             self._cache.clear_pause()
 
     def _fall_back_to_the_api(self, reason: str) -> None:
-        """Ask the releases API when the static feed could not answer."""
+        """Ask the releases API when the static feed could not answer.
+
+        GitHub's pause governs its API, not the feed, so it is honoured HERE:
+        the round still reports the wait the server named, but only after the
+        feed has had its say. A pause that is still running costs no request
+        and never turns a working feed into a refusal.
+        """
         if APP_CONFIG.FEED_ONLY_UPDATES:
             # Rehearsal build: the feed is the ONLY source, so a feed that
             # cannot answer is the round's own answer - never a second ask that
@@ -1442,7 +1502,7 @@ class UpdateChecker(QObject):
     def download_update(self, url: str, destination, expected_sha256: str = '',
                         version: str = '', *, _restart_depth: int = 0) -> bool:
         """Stream the update asset to `destination` chunk by chunk; emits
-        download_progress, then update_downloaded(path, version) after sha256
+        download_progress, then update_downloaded(path, version, sha256) after sha256
         verification, or download_failed. Returns True when a download was
         started, False when it was rejected (another one already running).
 
@@ -1617,6 +1677,25 @@ class UpdateChecker(QObject):
             offset = 0
             return True
 
+        def _response_invalidates_resume() -> bool:
+            """Whether the reply's answer shows it did not continue the part.
+
+            A transport failure with no HTTP response at all has proven
+            nothing about the prefix, so it keeps the bytes already collected;
+            a status that is not the requested 206 continuation does.
+            """
+            if not attempted_resume:
+                return False
+            status = reply.attribute(
+                QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+            if status is None:
+                return False
+            if status == 206:
+                start = _content_range_start(
+                    bytes(reply.rawHeader("Content-Range")))
+                return start != offset
+            return True
+
         def _arbitrate_response():
             """Does this response continue the part, or was the range ignored?
 
@@ -1747,7 +1826,12 @@ class UpdateChecker(QObject):
                         if error == QNetworkReply.NetworkError.OperationCanceledError:
                             raise RuntimeError("canceled")
                         message = self._error_text(reply)
-                        if _restart_from_zero(f"the server refused the resume ({message})"):
+                        # Only a reply that invalidated the resume earns the
+                        # from-zero restart: a transport failure after a valid
+                        # 206 continuation keeps the prefix it already built.
+                        if _response_invalidates_resume() \
+                                and _restart_from_zero(
+                                    f"the server refused the resume ({message})"):
                             return
                         # A dropped link leaves the bytes it delivered: that is
                         # the prefix the user's next retry continues from.
@@ -1765,7 +1849,9 @@ class UpdateChecker(QObject):
                         raise RuntimeError("Downloaded update failed the sha256 check; it was not saved.")
                     os.replace(part_path, destination_path)
                     logger.info(f"Update file saved to {destination_path} (sha256 verified).")
-                    self.update_downloaded.emit(destination_path, version)
+                    trusted_digest = expected_sha256.lower()
+                    self.update_downloaded.emit(destination_path, version,
+                                                trusted_digest)
                 except Exception as e:
                     _discard_part()
                     logger.error(f"Update download failed: {e}")
@@ -2035,7 +2121,8 @@ class UpdateChecker(QObject):
                         "Downloaded update failed the sha256 check; it was not saved.")
                 os.replace(part_path, destination_path)
                 logger.info(f"Update file saved to {destination_path} (sha256 verified).")
-                self.update_downloaded.emit(destination_path, version)
+                self.update_downloaded.emit(destination_path, version,
+                                            expected_sha256.lower())
             except Exception as e:
                 try:
                     os.remove(part_path)

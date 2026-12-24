@@ -13,9 +13,9 @@ from html import escape
 from typing import Callable, Dict, List, Optional, Tuple
 
 import jdatetime
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QFont, QKeyEvent
-from PySide6.QtWidgets import (QBoxLayout, QGridLayout,
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QGridLayout,
                                QHBoxLayout, QLabel, QSizePolicy, QWidgetAction,
                                QVBoxLayout, QWidget)
 
@@ -70,6 +70,52 @@ class DayStyle:
     hover_text_color: Optional[str] = None
 
 
+class _InputModalityFilter(QObject):
+    """Remember whether the calendar's last input came from keyboard or pointer.
+
+    Overlays and their return-focus restore happen after either a key press
+    (Delete on a focused day, Escape in a card) or a pointer click (a menu row,
+    a button), and the focus-ring machinery distinguishes the two by focus
+    reason. The watcher sees every input event in the calendar's own tree -
+    including the popup menus and the go-to-date child window - so the focus
+    handoff keeps the user's input modality without the ring painting on
+    mouse-only paths."""
+
+    def __init__(self, calendar: "PersianCalendarWidget"):
+        super().__init__(calendar)
+        self._calendar = calendar
+        self._keyboard = False
+
+    def reset(self) -> None:
+        self._keyboard = False
+
+    def keyboard_driven(self) -> bool:
+        return self._keyboard
+
+    def eventFilter(self, obj, event):
+        etype = event.type()
+        if etype == QEvent.Type.KeyPress:
+            if self._belongs_to_calendar(obj):
+                self._keyboard = True
+        elif etype in (QEvent.Type.MouseButtonPress,
+                       QEvent.Type.MouseButtonDblClick,
+                       QEvent.Type.Wheel):
+            if self._belongs_to_calendar(obj):
+                self._keyboard = False
+        return False
+
+    def _belongs_to_calendar(self, obj) -> bool:
+        # Popup menus and child windows are separate native windows, so
+        # isAncestorOf() answers False for them; their Qt parent chain still
+        # walks back to the calendar.
+        widget = obj if isinstance(obj, QWidget) else None
+        while widget is not None:
+            if widget is self._calendar:
+                return True
+            widget = widget.parentWidget()
+        return False
+
+
 class PersianCalendarWidget(BaseFramelessWindow):
     """Main calendar widget displaying a month of Persian (Jalali) dates."""
     ROWS, COLS = 6, 7
@@ -100,9 +146,13 @@ class PersianCalendarWidget(BaseFramelessWindow):
                  reminder_prefill: Optional[Callable[[], Optional[dict]]] = None):
         super().__init__()
         # The popup body is the keyboard's seat while it is open (see
-        # showEvent): Qt would otherwise land the keyboard on the first
-        # control in the chain.
-        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        # showEvent), but it must not TAKE focus on a click inside one of its
+        # overlays: a ClickFocus ancestor would steal the keyboard from the
+        # editor's text box when its title or a label is clicked. Programmatic
+        # focus still works on NoFocus.
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._modality_watcher = _InputModalityFilter(self)
+        self._modality_filter_installed = False
         self.holidays_cache = holidays_cache
         self.user_events = user_events
         # The editor's add-mode prefill provider, handed to the widget in
@@ -154,7 +204,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
         self.add_keyboard_shortcut("Ctrl+PgDown", self._next_year_shortcut)
 
     def _install_arrow_maps(self) -> None:
-        """The popup's declared lines (ui/widgets/arrow_navigation.py): the header and
+        """The popup's declared lines: the header and
         the sub-bar each walk as one line, and the vertical edges are pinned
         to the control the map names instead of a nearest-centre guess. The
         date grid keeps its own day/week walk and is in neither line."""
@@ -198,7 +248,8 @@ class PersianCalendarWidget(BaseFramelessWindow):
         return (self.event_input_widget.isVisible()
                 or (self.go_to_window is not None
                     and self.go_to_window.isVisible())
-                or self._active_overlay is not None)
+                or (self._active_overlay is not None
+                    and self._active_overlay.isVisible()))
 
     # --- the band an open sub-window needs -----------------------------------------
 
@@ -351,6 +402,11 @@ class PersianCalendarWidget(BaseFramelessWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._modality_watcher.reset()
+        app = QApplication.instance()
+        if app is not None and not self._modality_filter_installed:
+            app.installEventFilter(self._modality_watcher)
+            self._modality_filter_installed = True
         # Nothing is ringed when the popup opens: the body takes the
         # keyboard, so a surface that closes returns it here rather than
         # to the month arrow Qt would have focused.
@@ -366,6 +422,10 @@ class PersianCalendarWidget(BaseFramelessWindow):
         Any open event editor and the custom tooltip are dismissed as well:
         both outlive their parent window otherwise (the tooltip is a separate
         top-level window and would keep floating over other applications)."""
+        app = QApplication.instance()
+        if app is not None and self._modality_filter_installed:
+            app.removeEventFilter(self._modality_watcher)
+            self._modality_filter_installed = False
         # First, while the editor is still up: whatever tore this popup down
         # (a tray click, a covered window, the setting flip) must not take the
         # user's half-written event with it.
@@ -411,6 +471,9 @@ class PersianCalendarWidget(BaseFramelessWindow):
             overlay.hide()
             self.overlay_blocker.hide()
             self._restore_popup_focus(previous)
+        # Re-derive after clearing the pointer: an already-hidden overlay
+        # fires no Hide event, and the band must not outlive the surface.
+        self._sync_sub_window_topmost()
 
     def _remember_surface_focus(self):
         """Remember the control a surface is about to cover.
@@ -441,7 +504,13 @@ class PersianCalendarWidget(BaseFramelessWindow):
             usable = False
         target = previous if usable else self
         target.clearFocus()
-        target.setFocus(Qt.FocusReason.OtherFocusReason)
+        target.setFocus(self._focus_reason_for_input())
+
+    def _focus_reason_for_input(self) -> Qt.FocusReason:
+        """Keyboard-driven focus shows its ring; pointer-driven stays quiet."""
+        if self._modality_watcher.keyboard_driven():
+            return Qt.FocusReason.ShortcutFocusReason
+        return Qt.FocusReason.OtherFocusReason
 
     def _present_overlay(self, overlay: ConfirmOverlay):
         """Dim the grid and raise ``overlay`` in the middle of the popup."""
@@ -455,7 +524,7 @@ class PersianCalendarWidget(BaseFramelessWindow):
         # the user opened this card on purpose (the Delete key, a row's trash
         # action). Esc still declines, and so does Tab -> «انصراف».
         (overlay.confirm_button or overlay.cancel_button).setFocus(
-            Qt.FocusReason.OtherFocusReason)
+            self._focus_reason_for_input())
 
     def focusNextPrevChild(self, forward):
         root = self._active_overlay
@@ -1049,7 +1118,11 @@ class PersianCalendarWidget(BaseFramelessWindow):
             self.fill_calendar_grid()
         except (ValueError, TypeError):
             pass
-        self.overlay_blocker.hide()
+        # Only the go-to-date dialog's dimmer belongs to this navigation: a
+        # reminder jump can land while the event editor or a confirm card
+        # still owns the blocker, and it must stay up with its surface.
+        if not self.event_input_widget.isVisible() and self._active_overlay is None:
+            self.overlay_blocker.hide()
 
     def _on_day_clicked(self, jdate: Optional[jdatetime.date]):
         # A trailing cell of month 12 belongs to the following year, so a click

@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 import time
 import unicodedata
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Iterable, List, Optional, Tuple
 
@@ -60,12 +61,466 @@ PENDING_UPDATE_FILE = "pending_update.json"
 STAGING_SUFFIX = ".new"
 BACKUP_SUFFIX = ".old"
 
+# Sentinel written into the staging sibling the moment the updater creates it.
+# A folder already sitting at the derived staging name is only cleared when it
+# carries this marker (i.e. a leftover from an earlier interrupted run);
+# anything else there is refused and left untouched.
+STAGING_MARKER_NAME = ".shamsitray-staging"
+
+# Written into the retired previous tree by the updater only after its
+# launched successor confirms readiness. A later boot deletes a `.old` sibling
+# only when this proof (or the live updater ownership marker naming the same
+# running version) is present, so an unrelated folder that happens to sit at
+# the backup name is never removed.
+RETIRED_BACKUP_MARKER_NAME = ".shamsitray-retired"
+RETIRED_BACKUP_FIELDS = ("protocol", "target_version")
+
 
 def update_scratch_dirs(app_dir) -> Tuple[Path, Path]:
     """(staging, backup) siblings of `app_dir` the swap renames through."""
     app_dir = Path(app_dir)
     return (app_dir.parent / f"{app_dir.name}{STAGING_SUFFIX}",
             app_dir.parent / f"{app_dir.name}{BACKUP_SUFFIX}")
+
+
+def staging_dir_is_owned(staging) -> bool:
+    """Whether `staging` was created by this updater (carries its sentinel)."""
+    return (Path(staging) / STAGING_MARKER_NAME).is_file()
+
+
+class UpdateTreeError(RuntimeError):
+    """The app folder cannot accept a portable update.
+
+    The exception text is the technical fact the log and updater keep; the
+    optional ``user_message`` is the Persian sentence the app-side stager can
+    show without leaking paths or English diagnostics.
+    """
+
+    def __init__(self, message: str, user_message: str = ""):
+        super().__init__(message)
+        self.user_message = user_message or message
+
+
+def check_update_tree(app_dir) -> None:
+    """Read-only preflight of the folder a portable update would swap.
+
+    Shared by the app-side stager - so a refusal reaches the user while the
+    app still runs - and the standalone updater, so the two halves cannot
+    disagree. Nothing here writes, renames or deletes.
+    """
+    app_dir = Path(app_dir)
+    if not app_dir.is_dir():
+        raise UpdateTreeError(
+            f"the app folder was not found: {app_dir}",
+            "پوشه برنامه پیدا نشد؛ بروزرسانی ممکن نیست.")
+    if not (app_dir / PORTABLE_MARKER_FILE).is_file():
+        raise UpdateTreeError(
+            f"{PORTABLE_MARKER_FILE} is missing next to the exe - this copy "
+            "is not marked as portable, so the update refuses to touch it",
+            "نشانه نسخه پرتابل کنار برنامه پیدا نشد؛ این نسخه قابلیت بروزرسانی ندارد.")
+    if not (app_dir / APP_EXE_NAME).is_file():
+        raise UpdateTreeError(
+            f"the app executable ({APP_EXE_NAME}) is missing",
+            "فایل اجرایی برنامه پیدا نشد؛ بروزرسانی ممکن نیست.")
+    staging, backup = update_scratch_dirs(app_dir)
+    if staging.exists() and not staging_dir_is_owned(staging):
+        raise UpdateTreeError(
+            f"an unrelated folder already occupies the update staging path "
+            f"{staging} - move it out of the way, then try the update again",
+            "پوشه ای ناشناس جای پوشه موقت بروزرسانی را گرفته است. آن را جابه جا "
+            "کنید و دوباره تلاش کنید.")
+    if backup.exists():
+        live_data = app_dir / PORTABLE_DATA_DIR_NAME
+        backup_data = backup / PORTABLE_DATA_DIR_NAME
+        if backup_data.is_dir() and not live_data.is_dir():
+            # An interrupted update can leave the store only inside the
+            # backup tree: a failed swap moves Data back there, and a broken
+            # rollback can stop before the previous version is restored.
+            raise UpdateTreeError(
+                f"a previous update was interrupted and left {backup} beside "
+                f"the app folder - your {PORTABLE_DATA_DIR_NAME} folder is "
+                f"inside it; restore the previous version before updating: "
+                f"close the app, move {app_dir.name} aside without deleting "
+                f"it, rename {backup} to {app_dir}, and start the app",
+                "بروزرسانی قبلی نیمه کاره مانده و داده های شما در پوشه پشتیبان "
+                "است. برنامه را ببندید، پوشه برنامه را کنار بگذارید و پوشه "
+                "پشتیبان را به جای آن برگردانید.")
+        # A completed update leaves the previous version in the backup as the
+        # manual rollback copy; the live tree holds the current store, so the
+        # backup only has to be kept or moved out of the way.
+        raise UpdateTreeError(
+            f"a previous update left its backup at {backup} beside the app "
+            f"folder - keep it as a manual rollback copy or move it out of "
+            f"the way, then try the update again; the current "
+            f"{PORTABLE_DATA_DIR_NAME} folder inside {app_dir.name} is "
+            f"left untouched",
+            "از بروزرسانی قبلی یک پوشه پشتیبان کنار برنامه مانده است. آن را "
+            "نگه دارید یا جابه جا کنید و دوباره تلاش کنید.")
+
+
+# The updater's per-copy ownership marker: a sibling of the app folder (so
+# the swap's tree renames never carry it away) naming the temp updater copy
+# it runs from. While an owner marker whose copy is still alive exists, the
+# updater owns the swap even when the pending record is temporarily absent
+# from the live Data path mid-swap.
+OWNER_FILE_SUFFIX = ".update-owner"
+OWNER_FIELDS = ("protocol", "updater_temp_path", "target_version")
+
+
+def update_owner_path(app_dir) -> Path:
+    """The updater ownership marker beside `app_dir`."""
+    app_dir = Path(app_dir)
+    return app_dir.parent / f"{app_dir.name}{OWNER_FILE_SUFFIX}"
+
+
+def write_update_owner(app_dir, updater_temp_path, target_version) -> Path:
+    """Write the updater ownership marker atomically before any swap work."""
+    owner_path = update_owner_path(app_dir)
+    payload = {
+        "protocol": UPDATER_PROTOCOL_VERSION,
+        "updater_temp_path": str(updater_temp_path),
+        "target_version": str(target_version),
+    }
+    body = json.dumps({key: _record_jsonable(payload.get(key))
+                       for key in OWNER_FIELDS},
+                      ensure_ascii=False, indent=2)
+    tmp = owner_path.with_name(owner_path.name + ".tmp")
+    try:
+        tmp.write_text(body + "\n", encoding="utf-8")
+        os.replace(tmp, owner_path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    return owner_path
+
+
+OWNER_REMOVE_ATTEMPTS = 5
+OWNER_REMOVE_RETRY_S = 0.02
+
+
+def remove_update_owner(app_dir) -> bool:
+    """Remove the updater ownership marker best-effort.
+
+    A waiting boot polls this marker while the updater finishes; on Windows
+    its open read handle can make the unlink fail with a sharing violation.
+    A short retry lets the next sample pass before reporting the failure.
+    """
+    path = update_owner_path(app_dir)
+    for attempt in range(OWNER_REMOVE_ATTEMPTS):
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if attempt + 1 == OWNER_REMOVE_ATTEMPTS:
+                return False
+            time.sleep(OWNER_REMOVE_RETRY_S)
+    return False
+
+
+class UpdaterBusyError(RuntimeError):
+    """Another updater run already holds this app folder's serialization lock."""
+
+
+class AutostartBusyError(RuntimeError):
+    """The host-wide autostart lock could not be acquired (busy or unusable)."""
+
+
+def _try_os_lock(fd: int) -> bool:
+    """Take an exclusive non-blocking byte-range lock, or report it busy."""
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _release_os_lock(fd: int) -> None:
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def app_identity_digest(app_dir) -> str:
+    """A stable 16-hex identity for one app folder path.
+
+    realpath-then-normcase normalization folds case, separator and 8.3
+    spelling variants of the same folder onto one digest.
+    """
+    canonical = os.path.normcase(
+        os.path.realpath(os.fspath(Path(app_dir))))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def updater_lock_path(app_dir) -> Path:
+    """The per-app-folder updater serialization lock (inside the shared temp)."""
+    digest = app_identity_digest(app_dir)
+    return shared_temp_dir() / f"ShamsiTray-updater-{digest}.lock"
+
+
+# ONE deterministic staged-updater name per app folder. Keying it by the
+# folder's identity keeps separate portable copies sharing the temp dir from
+# overwriting each other's copy or letting a stale record delete another
+# copy's running image; the heal and the updater also require a record's
+# temp path to carry THIS copy's name, so a record cannot name arbitrary
+# files in the user's temp folder for deletion.
+TEMP_COPY_STEM = "ShamsiTrayPendingUpdater"
+
+
+def updater_copy_path(app_dir) -> Path:
+    """The one deterministic staged updater copy for `app_dir`."""
+    digest = app_identity_digest(app_dir)
+    return shared_temp_dir() / f"{TEMP_COPY_STEM}-{digest}.exe"
+
+
+@contextmanager
+def updater_run_lock(app_dir):
+    """Serialize updater runs on one app folder before the ownership marker.
+
+    An OS byte-range lock (released by the OS if the process dies) is held
+    from before `write_update_owner` through the whole swap and marker
+    cleanup. A second run refuses instead of overwriting the first run's
+    marker, consuming its staging tree or clearing its owner in `finally`;
+    the boot heal takes it too so stale-marker removal cannot race marker
+    publication.
+    Existence of a marker file alone is never the lock, so a crash leaves
+    nothing that blocks a later run.
+    """
+    path = updater_lock_path(app_dir)
+    fd = os.open(os.fspath(path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        if not _try_os_lock(fd):
+            raise UpdaterBusyError(
+                "another update is already running for this app folder - "
+                "wait for it to finish and check for updates again")
+        locked = True
+        yield path
+    finally:
+        if locked:
+            _release_os_lock(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+# --- autostart serialization --------------------------------------------------
+# Every portable copy on the host shares one autostart Run value name, so the
+# read-check-write/delete sequence around it must be serialized ACROSS
+# processes: copy A's OFF must never read its own value and then delete a
+# value copy B just wrote. The lock is keyed by the value name (not the app
+# folder) and lives in the per-user LocalAppData temp folder resolved through
+# the shell API, never a process-specific TMP/TEMP/TMP override.
+AUTOSTART_LOCK_WAIT_S = 2.0
+_AUTOSTART_LOCK_POLL_S = 0.02
+
+
+def _local_appdata_temp() -> Path:
+    """The per-user LocalAppData Temp known folder; raises OSError."""
+    if os.name != "nt":
+        return Path(tempfile.gettempdir())
+    buf = ctypes.create_unicode_buffer(32768)
+    hr = ctypes.windll.shell32.SHGetFolderPathW(
+        None, 0x001C, None, 0, buf)
+    if hr != 0 or not buf.value:
+        code = hr & 0xFFFFFFFF
+        raise OSError(
+            f"could not resolve LocalAppData (0x{code:08x})")
+    return Path(buf.value) / "Temp"
+
+
+def _profile_dir() -> Path:
+    """The user profile known folder, resolved through the shell; raises
+    OSError.
+
+    Never the process environment: two launches of the same user can carry
+    different LOCALAPPDATA or USERPROFILE values, and a fallback read from
+    either would split the instance lock and the updater's readiness files
+    into different namespaces. The shell API answers per user, so every
+    process agrees.
+    """
+    if os.name != "nt":
+        return Path(tempfile.gettempdir())
+    buf = ctypes.create_unicode_buffer(32768)
+    hr = ctypes.windll.shell32.SHGetFolderPathW(
+        None, 0x0028, None, 0, buf)
+    if hr != 0 or not buf.value:
+        code = hr & 0xFFFFFFFF
+        raise OSError(
+            f"could not resolve the user profile (0x{code:08x})")
+    return Path(buf.value)
+
+
+def _fallback_temp_dir() -> Path:
+    """A deterministic per-user temp folder when the shell known folder is
+    unavailable.
+
+    Never the process TMP/TEMP/TMPDIR override, and never a process
+    environment value such as LOCALAPPDATA or USERPROFILE either: every
+    launch for this user must resolve one folder for the instance lock,
+    updater lock, record containment and readiness files, so a boot cannot
+    look elsewhere and mistake a live updater's signals for foreign ones.
+    The profile folder comes from the shell, which is per user and identical
+    for every process. If it cannot be resolved, the operation that needs it
+    fails and refuses; it is never silently moved to a per-launch directory.
+    """
+    if os.name != "nt":
+        return Path(tempfile.gettempdir())
+    return _profile_dir() / "AppData" / "Local" / "Temp"
+
+
+def shared_temp_dir() -> Path:
+    """The temp folder every process of this user resolves identically.
+
+    Process TMP/TEMP/TMPDIR overrides are per-launch: a boot, the updater
+    and a second copy could otherwise look in different folders for the same
+    instance lock, updater lock, record-named copy or readiness file. The
+    LocalAppData known folder is the same for every process of the user; when
+    it cannot be resolved or its Temp folder is absent, a deterministic
+    per-user fallback is used instead of the process temp dir.
+    """
+    try:
+        known = _local_appdata_temp()
+    except (OSError, AttributeError):
+        known = None
+    if known is not None and known.is_dir():
+        return known
+    return _fallback_temp_dir()
+
+
+def _autostart_lock_dir() -> Path:
+    """The per-user lock directory shared by every copy on the host."""
+    return _local_appdata_temp()
+
+
+def autostart_lock_path(value_name: str) -> Path:
+    """The host-wide lock for one shared autostart Run value name."""
+    canonical = os.path.normcase(os.path.normpath(str(value_name).strip()))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return _autostart_lock_dir() / f"ShamsiTray-autostart-{digest}.lock"
+
+
+@contextmanager
+def autostart_run_lock(value_name: str, wait_s: Optional[float] = None):
+    """Serialize autostart Run-value mutations across every copy on the host.
+
+    A bounded wait absorbs a copy that is just finishing its own operation; a
+    holder that outlives the wait raises `AutostartBusyError` so the caller
+    refuses the operation instead of interleaving with it. `wait_s=0` makes
+    one non-blocking attempt (updater-launched boot reconciliation must not
+    outlast the updater's readiness window). A lock file that cannot be opened
+    is the same refusal, never a startup crash; exceptions raised by the
+    guarded registry operation itself are not caught here.
+    """
+    try:
+        path = autostart_lock_path(value_name)
+        fd = os.open(os.fspath(path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as e:
+        raise AutostartBusyError(
+            f"could not open the autostart lock: {e}") from e
+    locked = False
+    try:
+        wait = AUTOSTART_LOCK_WAIT_S if wait_s is None else max(0.0, float(wait_s))
+        deadline = time.monotonic() + wait
+        while not _try_os_lock(fd):
+            if time.monotonic() >= deadline:
+                raise AutostartBusyError(
+                    "another copy is updating the autostart entry; try again "
+                    "in a moment")
+            time.sleep(_AUTOSTART_LOCK_POLL_S)
+        locked = True
+        yield path
+    finally:
+        if locked:
+            _release_os_lock(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+# --- readiness handshake ------------------------------------------------------
+# The updater launches the new app with a per-launch token in its environment;
+# the app echoes the token into a ready file in the machine's temp dir once its
+# startup checks (and tray show) succeeded. The updater's launch confirmation
+# waits for that signal instead of treating process survival as a successful
+# boot - a surviving process stuck in the boot heal or about to fail its asset
+# checks is not a boot the update can commit to.
+UPDATE_READY_TOKEN_ENV = "SHAMSITRAY_UPDATER_READY_TOKEN"
+_UPDATE_TOKEN_BYTES = 16
+_UPDATE_TOKEN_HEX = frozenset("0123456789abcdef")
+_UPDATE_READY_PREFIX = "ShamsiTray-update-ready-"
+
+
+def new_update_token() -> str:
+    """A fresh lowercase hex launch token for one updater-launched boot."""
+    import secrets
+    return secrets.token_hex(_UPDATE_TOKEN_BYTES)
+
+
+def valid_update_token(value: object) -> Optional[str]:
+    """The token when it is exactly the 32-char lowercase hex shape, else None."""
+    if not isinstance(value, str):
+        return None
+    if len(value) != _UPDATE_TOKEN_BYTES * 2:
+        return None
+    if any(ch not in _UPDATE_TOKEN_HEX for ch in value):
+        return None
+    return value
+
+
+def update_ready_path(token: str) -> Path:
+    """The ready-file path for a validated launch token (inside the shared temp)."""
+    valid = valid_update_token(token)
+    if valid is None:
+        raise ValueError("invalid update readiness token")
+    return shared_temp_dir() / f"{_UPDATE_READY_PREFIX}{valid}.flag"
+
+
+def signal_update_ready(token: str) -> bool:
+    """Atomically write the readiness file for `token`; best-effort."""
+    try:
+        ready_path = update_ready_path(token)
+    except ValueError:
+        return False
+    tmp = ready_path.with_name(ready_path.name + ".tmp")
+    try:
+        tmp.write_text(token + "\n", encoding="utf-8")
+        os.replace(tmp, ready_path)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def update_ready_confirmed(token: str) -> bool:
+    """True when the app echoed `token` into its ready file."""
+    try:
+        ready_path = update_ready_path(token)
+        return ready_path.read_text(encoding="utf-8").strip() == token
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
 
 # The app's single-instance contention exit (src/main.py). The constant lives
 # in this Qt-free leaf because the updater's launch-confirm window reads it,
@@ -119,9 +574,13 @@ def validate_zip_entry_name(name: str, root: Optional[os.PathLike] = None) -> No
         raise ZipEntryError(f"colon in entry name (drive letter or ADS): {name!r}")
     if name.startswith("/"):
         raise ZipEntryError(f"absolute entry name: {name!r}")
-    parts = PurePosixPath(name).parts
-    if any(part in ("", ".", "..") for part in parts):
-        raise ZipEntryError(f"empty or .. segment in entry name: {name!r}")
+    # Judge the raw slash-separated segments BEFORE PurePosixPath normalizes
+    # them: it would drop "." or empty segments and turn "." into an empty
+    # parts tuple, which staging then indexed blindly.
+    raw_parts = tuple(name.split("/"))
+    if any(part in ("", ".", "..") for part in raw_parts):
+        raise ZipEntryError(f"empty or . / .. segment in entry name: {name!r}")
+    parts = raw_parts
     for part in parts:
         if part != part.rstrip(" ."):
             raise ZipEntryError(f"trailing dot/space in a name segment: {name!r}")
@@ -219,6 +678,11 @@ def bundle_manifest_text(root: os.PathLike) -> str:
 
 # --- version resources -------------------------------------------------------
 
+# Every component of a Windows VERSIONINFO resource is a 16-bit word; a
+# normalized version with a larger component can never match an exe's resource.
+MAX_VERSION_COMPONENT = 0xFFFF
+
+
 def normalize_version(value: object) -> Optional[str]:
     """A four-part dotted numeric version string, or None.
 
@@ -242,6 +706,22 @@ def normalize_version(value: object) -> Optional[str]:
         numbers.append(int(part))
     numbers.extend([0] * (4 - len(numbers)))
     return ".".join(str(n) for n in numbers)
+
+
+def version_fits_file_resource(normalized: Optional[str]) -> bool:
+    """True when a normalize_version() result can be a VERSIONINFO resource.
+
+    Each of the four dotted components must be <= 65535: a release tag like
+    `1.65536.0` normalizes to `1.65536.0.0` but no bundle executable can carry
+    that version resource, so the portable apply must refuse it before staging.
+    """
+    if normalized is None:
+        return False
+    try:
+        return all(int(part) <= MAX_VERSION_COMPONENT
+                   for part in normalized.split("."))
+    except (AttributeError, ValueError):
+        return False
 
 
 _VERSION_DLL: Optional[ctypes.WinDLL] = None
@@ -309,8 +789,17 @@ def write_pending_record(record_path, record: dict) -> None:
     body = json.dumps({key: _record_jsonable(record.get(key)) for key in RECORD_FIELDS},
                       ensure_ascii=False, indent=2)
     tmp = Path(record_path).with_name(Path(record_path).name + ".tmp")
-    tmp.write_text(body + "\n", encoding="utf-8")
-    os.replace(tmp, record_path)
+    try:
+        tmp.write_text(body + "\n", encoding="utf-8")
+        os.replace(tmp, record_path)
+    finally:
+        # Best-effort side-file cleanup: never masks the write/replace error
+        # and never touches the previous record (the atomic replace either
+        # landed the new one or left the old one in place).
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def _record_jsonable(value):
@@ -326,22 +815,55 @@ class HealResult:
     """What the boot self-heal did; the caller renders the user-facing part.
 
     ``data_error`` is the OSError text when the Data restore could not run —
-    a danger notice case. No field here is "record re-offered": a leftover
-    record is never re-offered at boot, by construction. ``apply_wait_s`` and
-    ``apply_settle_reason`` are diagnostics only (how long the boot yielded
-    to a live updater before repairing, and how that wait ended) — equality
-    ignores them so assertions on the repairs stay timing-free, and so do
+    a danger notice case. ``updater_busy`` says the settle cap expired with
+    the updater still live: no repair ran and none is safe. No field here is
+    "record re-offered": a leftover record is never re-offered at boot, by
+    construction. ``apply_wait_s`` and ``apply_settle_reason`` are
+    diagnostics only (how long the boot yielded to a live updater before
+    repairing, and how that wait ended) — equality ignores them so assertions
+    on the repairs stay timing-free, and so do
     ``handoff_required``/``version_read_failed`` (the boot-overlapped-swap
-    verdict; callers assert them directly).
+    verdict; callers assert them directly). ``backup_unverified`` says a
+    backup sibling's Data folder exists but carries no evidence tying it to
+    this copy, so it was left untouched for the operator to sort out.
     """
     data_restored: bool = False
     data_error: str = ""
     record_consumed: bool = False
     temp_cleared: bool = False
+    updater_busy: bool = False
+    backup_unverified: bool = False
     apply_wait_s: float = field(default=0.0, compare=False)
     apply_settle_reason: str = field(default="", compare=False)
     handoff_required: bool = field(default=False, compare=False)
     version_read_failed: bool = field(default=False, compare=False)
+
+
+# A failed Data restore must be diagnosable, but the rotating log lives INSIDE
+# Data - the folder that is absent precisely because the restore failed.
+# Writing a log record there would create the directory a later boot needs to
+# observe missing, so the failure goes to a temp-side line instead.
+BOOT_LOG_NAME = "ShamsiTrayBoot.log"
+
+
+def boot_log_path() -> Path:
+    """The temp-side diagnostics file for a boot that could not restore Data."""
+    return shared_temp_dir() / BOOT_LOG_NAME
+
+
+def record_boot_failure(text: str) -> Optional[Path]:
+    """Append one best-effort diagnostics line outside the user's Data dir.
+
+    Never raises: a diagnostics sink must not break the exit it describes.
+    """
+    try:
+        path = boot_log_path()
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"{stamp} {text}\n")
+        return path
+    except OSError:
+        return None
 
 
 # A boot that arrives while an updater may still be acting on the pending
@@ -379,6 +901,91 @@ APPLY_SETTLE_HOLD_S = 1.0
 # through both, so only a crashed stager can expose it to a boot.
 APPLY_DEAD_SAMPLES = 2
 _LIVE_RECORD_STATES = ("staged", "applying")
+_RECORD_STATES = ("staged", "applying", "failed")
+
+
+def _backup_has_installation_provenance(app_dir: Path,
+                                        backup_data: Path) -> bool:
+    """Whether this copy's update history proves the backup Data is its own.
+
+    A backup sibling's Data alone is ambiguous: another portable copy or an
+    unrelated folder can sit there. Only a validated ownership marker beside
+    this app folder, or the pending record that moved with the backup naming
+    THIS copy's deterministic updater temp name, ties it to this installation.
+    """
+    if _read_update_owner(app_dir) is not None:
+        return True
+    try:
+        record = json.loads(
+            (backup_data / PENDING_UPDATE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(record, dict):
+        return False
+    if record.get("protocol") != UPDATER_PROTOCOL_VERSION:
+        return False
+    if record.get("state") not in _RECORD_STATES:
+        return False
+    return contained_temp_path(record.get("updater_temp_path"),
+                               app_dir) is not None
+
+
+def _backup_restore_unverified(app_dir: Path) -> bool:
+    """True when only an unverified backup Data folder stands to restore."""
+    if (app_dir / PORTABLE_DATA_DIR_NAME).is_dir():
+        return False
+    backup_data = update_scratch_dirs(app_dir)[1] / PORTABLE_DATA_DIR_NAME
+    if not backup_data.is_dir():
+        return False
+    return not _backup_has_installation_provenance(app_dir, backup_data)
+
+
+def contained_temp_path(value: object,
+                        app_dir: Optional[Path] = None) -> Optional[Path]:
+    """`value` as a path inside the shared temp dir, or None.
+
+    Both writers put the updater's temp copy there, so containment is the
+    rule a record's path is judged against before it may be probed or
+    deleted: a record naming anything else is corrupt. The shared dir is the
+    known-folder temp, never a process TMP/TEMP override - a boot launched
+    with a different override must still accept the updater's copy as ours.
+    The comparison runs on resolved paths - TEMP env vars can carry an 8.3
+    spelling (..\\RAYLAP~1\\..\\Temp), so one process's spelling is another's
+    different spelling of the same dir and a string comparison would refuse a
+    legitimate copy (a frozen E2E observed exactly that).
+
+    With `app_dir`, the file must also carry THIS copy's deterministic
+    updater name (`updater_copy_path`): a record from another copy or one
+    edited on the portable drive can then never select an arbitrary file in
+    the user's temp folder for probing or deletion.
+    """
+    if not (isinstance(value, str) and value.strip()):
+        return None
+    candidate = Path(value)
+    try:
+        resolved = candidate.resolve()
+        temp_root = shared_temp_dir().resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(temp_root):
+        return None
+    if app_dir is not None:
+        expected = updater_copy_path(app_dir).name.casefold()
+        if resolved.name.casefold() != expected:
+            return None
+    return candidate
+
+
+def _contained_temp_copy(record: object, app_dir: Path) -> Optional[Path]:
+    """The record's temp updater copy for `app_dir`, only when it sits inside
+    the machine's temp dir under this copy's expected name and exists.
+    """
+    temp_path = contained_temp_path(
+        record.get("updater_temp_path") if isinstance(record, dict) else None,
+        app_dir)
+    if temp_path is None or not temp_path.is_file():
+        return None
+    return temp_path
 
 
 def temp_roots() -> tuple:
@@ -409,7 +1016,7 @@ def temp_roots() -> tuple:
     return tuple(roots)
 
 
-def contained_temp_path(path_value) -> Optional[Path]:
+def _path_in_temp_roots(path_value) -> Optional[Path]:
     """A path read back from disk, only when it resolves inside temp.
 
     The comparison runs on resolved paths, because a TEMP env can carry an
@@ -445,7 +1052,7 @@ def contained_temp_file(path_value) -> Optional[Path]:
     A ``Path`` is accepted beside the string form: the pending record's own
     reader normalizes ``zip_path`` into one before this sees it.
     """
-    candidate = contained_temp_path(path_value)
+    candidate = _path_in_temp_roots(path_value)
     if candidate is None or not candidate.is_file():
         return None
     return candidate
@@ -471,22 +1078,10 @@ def app_folder_in_temp(app_dir) -> bool:
         return False
     if not str(folder).strip() or not folder.is_dir():
         return False
-    return contained_temp_path(folder) is not None
+    return _path_in_temp_roots(folder) is not None
 
 
-def _contained_temp_copy(record: object) -> Optional[Path]:
-    """The record's temp updater copy, only when it sits inside the
-    machine's temp dir.
-
-    Both writers put the copy there, so a record naming anything else is
-    corrupt: the path is neither probeable nor deletable. The containment
-    rule itself lives in ``contained_temp_file``.
-    """
-    temp = record.get("updater_temp_path") if isinstance(record, dict) else None
-    return contained_temp_file(temp)
-
-
-def _live_offer(record_path: Path) -> Optional[dict]:
+def _live_offer(record_path: Path, app_dir: Path) -> Optional[dict]:
     """The pending record while an updater may still be acting on it.
 
     Live means the state says the updater owns it AND the temp copy it
@@ -501,7 +1096,7 @@ def _live_offer(record_path: Path) -> Optional[dict]:
         return None
     if record.get("state") not in _LIVE_RECORD_STATES:
         return None
-    if _contained_temp_copy(record) is None:
+    if _contained_temp_copy(record, app_dir) is None:
         return None
     return record
 
@@ -526,11 +1121,105 @@ def _updater_process_alive(image_path: Path) -> bool:
         return True
 
 
+def _read_update_owner(app_dir: Path) -> Optional[dict]:
+    """The updater ownership marker beside `app_dir`, validated, or None.
+
+    The marker lives outside the app folder so the swap's tree renames never
+    carry it away. Only a marker naming a temp-contained copy counts.
+    """
+    try:
+        owner = json.loads(update_owner_path(app_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(owner, dict):
+        return None
+    if owner.get("protocol") != UPDATER_PROTOCOL_VERSION:
+        return None
+    if contained_temp_path(owner.get("updater_temp_path"), app_dir) is None:
+        return None
+    return owner
+
+
+def live_update_owner(app_dir) -> bool:
+    """True when the ownership marker names a temp copy that is still alive.
+
+    A missing marker, an unreadable or foreign-protocol one, a copy outside
+    the machine's tempdir or under another name, or a copy that opens for
+    write all read as not live. The probe creates and removes nothing:
+    stale-marker cleanup belongs to the post-lock heal.
+    """
+    app_dir = Path(app_dir)
+    owner = _read_update_owner(app_dir)
+    if owner is None:
+        return False
+    copy = _contained_temp_copy(owner, app_dir)
+    return copy is not None and _updater_process_alive(copy)
+
+
+def await_update_ready(app_dir, timeout_s: Optional[float] = None) -> bool:
+    """Wait before taking the instance lock while an updater owns this folder.
+
+    A manual launch that arrives while an updater holds the ownership marker
+    must not acquire the successor's lock during the swap/launch-confirm
+    window: the updater's own child would then read `ALREADY_RUNNING_EXIT`
+    before doing any startup checks, while the competing boot has not yet
+    confirmed its own. It also may not sit in the boot heal while the updater
+    still owns the folder. So it yields until the updater finishes and
+    removes the marker, then proceeds (and normally contends with the running
+    successor).
+
+    Returns True when the liveness cap expired with the updater still alive
+    (busy); False when no live updater owns the folder - no marker, or a
+    marker whose temp copy is missing or dead. The wait is read-only: it
+    creates, modifies and removes no files - a stale marker is left for the
+    post-lock heal to clear while no updater can be publishing a new one.
+    Nothing is logged (logging could pre-create Data before the boot heal
+    observes it absent).
+    """
+    app_dir = Path(app_dir)
+    cap = APPLY_LIVENESS_CAP_S if timeout_s is None else timeout_s
+    deadline = None
+    while True:
+        if not live_update_owner(app_dir):
+            return False
+        if deadline is None:
+            deadline = time.monotonic() + cap
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(APPLY_SETTLE_POLL_S)
+
+
+def _poll_update_state(app_dir: Path, record_path: Path) -> Tuple[str, Optional[Path], str]:
+    """(kind, temp_copy, state_name) for one liveness observation.
+
+    ``live`` names an existing contained temp copy that must be probed (a
+    live record first, otherwise the per-copy ownership marker). ``endgame``
+    is an ownership marker whose copy is already gone - the boot keeps the
+    settle hold instead of treating that as settled instantly. ``inactive``
+    means neither signal exists.
+    """
+    record = _live_offer(record_path, app_dir)
+    if record is not None:
+        copy = _contained_temp_copy(record, app_dir)
+        if copy is not None:
+            return "live", copy, str(record.get("state") or "")
+        return "endgame", None, str(record.get("state") or "")
+    owner = _read_update_owner(app_dir)
+    if owner is not None:
+        copy = _contained_temp_copy(owner, app_dir)
+        if copy is not None:
+            return "live", copy, "owner"
+        return "endgame", None, "owner"
+    return "inactive", None, ""
+
+
 def _log_live_yield(state: object) -> None:
-    # Best-effort and premise-guarded: the caller only reaches this after
-    # _live_offer has just read the record file, which lives inside Data -
-    # so Data exists, and no logging path here can pre-create a dir the
-    # heal needs absent. A diagnostics line must never break the boot.
+    # Best-effort and premise-guarded. Liveness may come from the ownership
+    # marker alone while the pending record is absent and the live Data
+    # directory does not exist yet (mid-swap the record rode the tree rename
+    # away), so this log can run without a readable record or existing Data.
+    # The shared file handler is delayed and never creates missing
+    # directories, and a diagnostics line must never break the boot.
     try:
         _log.info(
             "portable boot heal: an updater may still be applying the "
@@ -539,40 +1228,39 @@ def _log_live_yield(state: object) -> None:
         pass
 
 
-def _wait_for_settle(record_path: Path) -> Tuple[float, str]:
+def _wait_for_settle(app_dir: Path, record_path: Path) -> Tuple[float, str]:
     """Yield to a live updater until it settles; (seconds waited, reason).
 
-    ``"settled"`` means the record stopped being live and STAYED that way
-    for the hold window: the updater consumed it (success), rewrote it to
-    a dead state (a failed rollback), or is gone long enough that its
-    state is stale. ``"updater_died"`` means the recorded temp copy opened
-    for write on ``APPLY_DEAD_SAMPLES`` consecutive samples while the
-    record still said staged/applying - the updater runs from that copy,
-    so an openable copy means it is gone, and there is no hold because a
-    dead updater runs no renames. ``"deadline"`` means the cap expired
-    with the copy still locked: a live-but-stuck updater, healed as the
-    ordinary interrupted-update case. A record that was never live
-    answers ``(0.0, "")`` without waiting.
+    ``"settled"`` means neither the live record nor the per-copy ownership
+    marker names a live updater and that state STAYED so for the hold
+    window: the updater consumed the record (success), rewrote it to a dead
+    state (a failed rollback), or finished its apply and removed its
+    marker. ``"updater_died"`` means the recorded (or owner-named) temp copy
+    opened for write on ``APPLY_DEAD_SAMPLES`` consecutive samples - the
+    updater runs from that copy, so an openable copy means it is gone, and
+    there is no hold because a dead updater runs no renames. ``"deadline"``
+    means the cap expired with the copy still locked: a live-but-stuck
+    updater that may resume its renames at any time, so the boot reports
+    busy and repairs nothing. A boot that never saw a live signal answers
+    ``(0.0, "")`` without waiting.
     """
-    record = _live_offer(record_path)
-    if record is None:
+    kind, _copy, state = _poll_update_state(app_dir, record_path)
+    if kind == "inactive":
         return 0.0, ""
-    _log_live_yield(record.get("state"))
+    if kind == "live":
+        _log_live_yield(state)
     start = time.monotonic()
     settled_since = None
     dead_streak = 0
     while time.monotonic() - start < APPLY_LIVENESS_CAP_S:
-        record = _live_offer(record_path)
-        if record is not None:
+        kind, temp_copy, _state = _poll_update_state(app_dir, record_path)
+        if kind == "live" and temp_copy is not None and temp_copy.is_file():
+            # The copy vanished between the record/owner read and the
+            # probe: the updater ends by unlinking it right after consuming
+            # the record, so this reads as its endgame, not as death - the
+            # settle hold absorbs it.
             settled_since = None
-            temp_copy = _contained_temp_copy(record)
-            if temp_copy is None:
-                # The copy vanished between the record read and the probe;
-                # the updater ends by unlinking it right after consuming
-                # the record, so this reads as its endgame, not as death -
-                # the next poll re-reads the record.
-                dead_streak = 0
-            elif _updater_process_alive(temp_copy):
+            if _updater_process_alive(temp_copy):
                 dead_streak = 0
             else:
                 dead_streak += 1
@@ -647,25 +1335,42 @@ def _handoff_verdict(app_dir: Path, settle_reason: str,
     return False, False
 
 
-def _record_target_version(record_path: Path) -> Optional[str]:
-    """The staged update's target version, read BEFORE the wait runs.
-
-    The wait can end with the record already gone (the updater consumed it
-    on success), so the target the handoff verdict needs is captured up
-    front.
-    """
+def _dead_state_record(record_path: Path) -> bool:
+    """True when a readable record on disk is in a settled non-live state
+    (the updater's failed-rollback record). Absent or unreadable is False."""
     try:
         record = json.loads(record_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return False
+    return (isinstance(record, dict)
+            and record.get("state") not in _LIVE_RECORD_STATES)
+
+
+def _record_target_version(app_dir: Path,
+                           record_path: Path) -> Optional[str]:
+    """The staged update's target version, read BEFORE the wait runs.
+
+    The wait can end with the record already gone (the updater consumed it
+    on success, and mid-swap the record rides the tree renames), so the
+    target the handoff verdict needs is captured up front from a live
+    record - or from the per-copy ownership marker when the record is
+    temporarily absent during the swap. A dead-state record cannot name a
+    live update and is never trusted as a handoff target.
+    """
+    source = _live_offer(record_path, app_dir)
+    if source is None:
+        source = _read_update_owner(app_dir)
+    if not isinstance(source, dict):
         return None
-    if not isinstance(record, dict):
-        return None
-    target = record.get("target_version")
-    return target if isinstance(target, str) and target.strip() else None
+    target = source.get("target_version")
+    if isinstance(target, str) and target.strip():
+        return target
+    return None
 
 
 def heal_interrupted_update(app_dir,
-                            running_version: Optional[str] = None) -> HealResult:
+                            running_version: Optional[str] = None,
+                            launched_by_updater: bool = False) -> HealResult:
     """The one boot self-heal of an interrupted portable update, run BEFORE
     the app pre-creates its Data folder (an ensured empty dir would defeat
     the restore's rename) and UNDER the single-instance lock: a boot racing
@@ -695,14 +1400,70 @@ def heal_interrupted_update(app_dir,
     the running process is older, `HealResult.handoff_required` says this
     old-image boot should exit and let the updated exe run (main.py does
     the spawn). A `None` running version keeps the handoff inert.
+
+    ``launched_by_updater`` marks the successor process the updater itself
+    started with the readiness token: the updater still owns the record and
+    its temp copy until readiness is confirmed, so this boot skips the wait,
+    the record consumption/temp cleanup and the handoff. It still repairs a
+    missing Data dir, which is a no-op after a completed swap.
+
+    A wait cap that expires on a live updater returns ``updater_busy=True``
+    and touches nothing: the updater still owns the swap and may resume, so
+    no restore, record consumption, temp cleanup or marker removal happens.
     """
     app_dir = Path(app_dir)
     if not (app_dir / PORTABLE_MARKER_FILE).is_file():
         return HealResult()
     record_path = app_dir / PORTABLE_DATA_DIR_NAME / PENDING_UPDATE_FILE
-    target_version = _record_target_version(record_path)
-    apply_wait_s, apply_settle_reason = _wait_for_settle(record_path)
+    if launched_by_updater:
+        if _backup_restore_unverified(app_dir):
+            return HealResult(backup_unverified=True)
+        data_restored, data_error = _restore_data_dir(app_dir)
+        return HealResult(data_restored=data_restored, data_error=data_error)
+    target_version = _record_target_version(app_dir, record_path)
+    apply_wait_s, apply_settle_reason = _wait_for_settle(app_dir, record_path)
+    if apply_settle_reason == "deadline":
+        # The wait's cap bounds this boot's startup, not the updater: a
+        # live-but-stuck updater still owns the swap and may resume its
+        # renames at any moment. Touching Data or the record here would pull
+        # the store, marker or temp copy out from under it, so report busy
+        # and leave everything exactly as found for main() to exit.
+        return HealResult(apply_wait_s=apply_wait_s,
+                          apply_settle_reason="deadline",
+                          updater_busy=True)
+    if (apply_settle_reason == "" and target_version is not None
+            and not _dead_state_record(record_path)):
+        # A live record was present when the target was captured, then
+        # finished and consumed itself before the first poll: the updater
+        # settled between the two reads, so the handoff must see a settled
+        # wait rather than a no-signal boot. A dead-state record still on
+        # disk is the updater's failed rollback, not a completed update.
+        apply_settle_reason = "settled"
+    # The backup restore runs BEFORE stale-marker cleanup: the marker is one
+    # of the two pieces of ownership provenance the restore demands. An
+    # unverified backup is refused before any cleanup or record consumption
+    # so both trees stay exactly as found.
+    if _backup_restore_unverified(app_dir):
+        return HealResult(backup_unverified=True,
+                          apply_wait_s=apply_wait_s,
+                          apply_settle_reason=apply_settle_reason)
     data_restored, data_error = _restore_data_dir(app_dir)
+    # The updater settled (or is gone): a surviving ownership marker is
+    # stale and would make every later boot wait again. Coordinate the
+    # removal with marker publication (the updater holds the run lock from
+    # before publishing its marker through its own cleanup) and recheck
+    # liveness while holding that protection, so a new updater's marker is
+    # never removed on a stale observation. A busy lock means a live run
+    # owns the folder and its marker is left for that run / a later boot.
+    # A failed restore keeps the marker: it may be the only provenance
+    # tying the backup's Data to this copy, so the next boot can retry.
+    if not data_error and update_owner_path(app_dir).is_file():
+        try:
+            with updater_run_lock(app_dir):
+                if not live_update_owner(app_dir):
+                    remove_update_owner(app_dir)
+        except (UpdaterBusyError, OSError):
+            pass
     record_consumed, temp_cleared = _consume_pending_record(app_dir)
     handoff_required, version_read_failed = _handoff_verdict(
         app_dir, apply_settle_reason, target_version, running_version,
@@ -716,12 +1477,15 @@ def heal_interrupted_update(app_dir,
 
 
 def _restore_data_dir(app_dir: Path) -> Tuple[bool, str]:
-    """Move the backup sibling's Data into the live folder when it is absent."""
+    """Move the backup sibling's Data into the live folder when it is absent
+    and its provenance ties it to this installation."""
     data_dir = app_dir / PORTABLE_DATA_DIR_NAME
     if data_dir.is_dir():
         return False, ""
     backup_data = update_scratch_dirs(app_dir)[1] / PORTABLE_DATA_DIR_NAME
     if not backup_data.is_dir():
+        return False, ""
+    if not _backup_has_installation_provenance(app_dir, backup_data):
         return False, ""
     try:
         os.rename(backup_data, data_dir)
@@ -740,7 +1504,7 @@ def _consume_pending_record(app_dir: Path) -> Tuple[bool, bool]:
     record_path = app_dir / PORTABLE_DATA_DIR_NAME / PENDING_UPDATE_FILE
     if not record_path.is_file():
         return False, False
-    temp_cleared = _clear_recorded_temp(record_path)
+    temp_cleared = _clear_recorded_temp(record_path, app_dir)
     try:
         record_path.unlink()
         return True, temp_cleared
@@ -748,14 +1512,14 @@ def _consume_pending_record(app_dir: Path) -> Tuple[bool, bool]:
         return False, temp_cleared
 
 
-def _clear_recorded_temp(record_path: Path) -> bool:
+def _clear_recorded_temp(record_path: Path, app_dir: Path) -> bool:
     try:
         record = json.loads(record_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         # An unreadable record is consumed all the same; without a name the
         # temp copy waits for the updater's own day-old sweep.
         return False
-    temp_path = _contained_temp_copy(record)
+    temp_path = _contained_temp_copy(record, app_dir)
     if temp_path is None:
         return False
     try:
@@ -814,6 +1578,11 @@ def take_update_announcement(app_dir, running_version: str,
     path = update_handoff_path(app_dir)
     try:
         raw = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        # Invalid UTF-8 is a torn note, not a reason to abort the boot: remove
+        # it so the next launch is not stuck on the same file.
+        _remove_quiet(path)
+        return None
     except OSError:
         return None
     try:
@@ -854,6 +1623,51 @@ def _remove_quiet(path: Path) -> None:
 
 # --- the superseded backup ----------------------------------------------------
 
+def _is_linked_path(path: Path) -> bool:
+    """A symlink, junction or Windows reparse point - never walked as a tree."""
+    path = Path(path)
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(path, "is_junction", None)
+        if is_junction is not None and is_junction():
+            return True
+        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+    except OSError:
+        return False
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse and attrs & reparse)
+
+
+def write_retired_backup_marker(backup_dir, target_version) -> Path:
+    """Write the updater's retirement proof inside the backup tree."""
+    backup_dir = Path(backup_dir)
+    if _is_linked_path(backup_dir):
+        raise OSError(f"refusing to write a marker through linked folder {backup_dir}")
+    marker_path = backup_dir / RETIRED_BACKUP_MARKER_NAME
+    if _is_linked_path(marker_path):
+        raise OSError(f"refusing to write a linked marker {marker_path}")
+    payload = {
+        "protocol": UPDATER_PROTOCOL_VERSION,
+        "target_version": str(target_version),
+    }
+    body = json.dumps({key: _record_jsonable(payload.get(key))
+                       for key in RETIRED_BACKUP_FIELDS},
+                      ensure_ascii=False, indent=2)
+    tmp = marker_path.with_name(marker_path.name + ".tmp")
+    if _is_linked_path(tmp):
+        raise OSError(f"refusing to write through linked marker temp {tmp}")
+    try:
+        tmp.write_text(body + "\n", encoding="utf-8")
+        os.replace(tmp, marker_path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    return marker_path
+
+
 def clean_superseded_backup(app_dir, running_version: str) -> bool:
     """Delete the retired tree(s) a completed update left beside the app.
 
@@ -865,9 +1679,15 @@ def clean_superseded_backup(app_dir, running_version: str) -> bool:
 
     Deliberately narrow - the marker is re-checked (a dev checkout or an
     installed copy can never delete into), a pending record means a swap is in
-    flight, and a backup whose exe reports THIS version is the live tree's own
-    duplicate and is left alone. The `.old` chain is walked because running a
-    backup by hand produces `.old.old`.
+    flight, a backup whose exe reports THIS version is left alone, and a backup
+    is deleted only with retirement provenance for THIS running version (the
+    updater's marker inside the backup, or the live ownership marker while the
+    successor confirms readiness). A backup missing its exe is resumed only
+    when it still carries that durable retirement marker, so an interrupted
+    deletion can finish while an unrelated folder stays untouched. A backup
+    that still holds Data is never touched: a completed swap moved the store
+    into the live tree, so Data there is not ours to delete. The `.old` chain
+    is walked because running a backup by hand produces `.old.old`.
     """
     app_dir = Path(app_dir)
     if not (app_dir / PORTABLE_MARKER_FILE).is_file():
@@ -875,16 +1695,71 @@ def clean_superseded_backup(app_dir, running_version: str) -> bool:
     if (app_dir / PORTABLE_DATA_DIR_NAME / PENDING_UPDATE_FILE).is_file():
         return False
     running = normalize_version(running_version)
+    if running is None:
+        return False
     removed = False
     for backup in _backup_chain(app_dir):
+        if _is_linked_path(backup):
+            continue
+        if (backup / PORTABLE_DATA_DIR_NAME).exists():
+            continue
         version = read_file_version(backup / APP_EXE_NAME)
         normalized = (normalize_version(".".join(str(part) for part in version))
                       if version is not None else None)
-        if running is not None and normalized == running:
+        if normalized == running:
             continue
-        if _rmtree_quiet(backup):
+        marker_valid = _backup_retired_marker_valid(backup, running)
+        if normalized is None:
+            # A partial earlier cleanup may already have removed the old exe:
+            # the durable retirement marker still authorizes the retry.
+            if not marker_valid:
+                continue
+        elif not _backup_is_retired_for(app_dir, backup, running):
+            continue
+        if not marker_valid:
+            # Live ownership is transient; make the proof durable before
+            # deleting anything so a partial removal can always resume.
+            try:
+                write_retired_backup_marker(backup, running)
+            except OSError:
+                continue
+        if _remove_retired_backup(backup):
             removed = True
     return removed
+
+
+def _backup_retired_marker_valid(backup: Path,
+                                 running: Optional[str]) -> bool:
+    """Whether `backup` carries the updater's durable proof for `running`."""
+    if running is None:
+        return False
+    backup = Path(backup)
+    if _is_linked_path(backup):
+        return False
+    marker_path = backup / RETIRED_BACKUP_MARKER_NAME
+    if _is_linked_path(marker_path):
+        return False
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(marker, dict):
+        return False
+    if marker.get("protocol") != UPDATER_PROTOCOL_VERSION:
+        return False
+    return normalize_version(marker.get("target_version")) == running
+
+
+def _backup_is_retired_for(app_dir: Path, backup: Path,
+                           running: Optional[str]) -> bool:
+    """Whether this installation's completed update produced `backup`."""
+    if running is None or _is_linked_path(backup):
+        return False
+    owner = _read_update_owner(app_dir)
+    if (owner is not None
+            and normalize_version(owner.get("target_version")) == running):
+        return True
+    return _backup_retired_marker_valid(backup, running)
 
 
 def _backup_chain(app_dir: Path) -> List[Path]:
@@ -894,26 +1769,87 @@ def _backup_chain(app_dir: Path) -> List[Path]:
     suffix = BACKUP_SUFFIX
     while len(chain) < 8:
         candidate = parent / f"{name}{suffix}"
-        if not candidate.is_dir():
+        if _is_linked_path(candidate) or not candidate.is_dir():
             break
         chain.append(candidate)
         suffix += BACKUP_SUFFIX
     return chain
 
 
+def _remove_retired_backup(backup: Path) -> bool:
+    """Remove an authorized backup while keeping its proof until the rest of
+    the tree is gone, so a partial removal resumes on the next boot."""
+    backup = Path(backup)
+    if _is_linked_path(backup):
+        return False
+    if (backup / PORTABLE_DATA_DIR_NAME).exists():
+        return False
+    marker = backup / RETIRED_BACKUP_MARKER_NAME
+    if _is_linked_path(marker):
+        return False
+    try:
+        marker_bytes = marker.read_bytes()
+        entries = sorted(backup.iterdir(), key=lambda entry: entry.name)
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.name == RETIRED_BACKUP_MARKER_NAME:
+            continue
+        if _is_linked_path(entry):
+            if not _unlink_quiet(entry):
+                return False
+        elif entry.is_dir():
+            if not _rmtree_quiet(entry):
+                return False
+        elif not _unlink_quiet(entry):
+            return False
+    try:
+        marker.unlink()
+    except OSError:
+        try:
+            os.chmod(marker, stat.S_IWRITE)
+            marker.unlink()
+        except OSError:
+            return False
+    try:
+        backup.rmdir()
+    except OSError:
+        # Put the proof back so a later boot can retry an empty directory.
+        try:
+            marker.write_bytes(marker_bytes)
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _unlink_quiet(path: Path) -> bool:
+    try:
+        path.unlink()
+        return True
+    except OSError:
+        try:
+            os.chmod(path, stat.S_IWRITE)
+            path.unlink()
+            return True
+        except OSError:
+            return False
+
+
 def _rmtree_quiet(path: Path) -> bool:
     """Remove a tree, tolerating the bundle's read-only files (the manifest)."""
+    failed = []
 
     def force(func, target, _exc):
         try:
             os.chmod(target, stat.S_IWRITE)
             func(target)
         except OSError:
-            pass
+            failed.append(target)
 
     try:
         shutil.rmtree(path, onexc=force)
-        return True
+        return not failed
     except OSError:
         return False
 
@@ -932,9 +1868,11 @@ _RESET_ENVIRONMENT_VAR = "PYINSTALLER_RESET_ENVIRONMENT"
 
 
 def sanitized_launch_env() -> dict:
-    """This process's env without the PyInstaller inheritance vars."""
+    """This process's env without the PyInstaller inheritance vars or a
+    stale updater readiness token (each launch carries its own if needed)."""
     env = {key: value for key, value in os.environ.items()
            if not any(key.startswith(prefix) for prefix in _STRIP_ENV_PREFIXES)}
+    env.pop(UPDATE_READY_TOKEN_ENV, None)
     env[_RESET_ENVIRONMENT_VAR] = "1"
     return env
 

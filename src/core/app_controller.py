@@ -26,6 +26,9 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from config import APP_CONFIG
 from core.event_service import EventService
 from core import portable_update
+from portable_common import (AutostartBusyError, app_folder_in_temp,
+                             autostart_run_lock, normalize_version,
+                             version_fits_file_resource)
 from core.reminder_engine import (
     SNOOZE_CUSTOM_KIND,
     SNOOZE_KINDS,
@@ -41,7 +44,6 @@ from core.reminder_engine import (
     snooze_target_allowed,
     snooze_until,
 )
-from portable_common import app_folder_in_temp
 from ui.windows.calendar_window import PersianCalendarWidget
 from ui.windows.converter_window import DateConverterWindow
 from ui.windows.date_distance_window import DateDistanceWindow
@@ -212,6 +214,72 @@ def _startup_executable_value() -> str:
         return f'"{sys.executable}"'
     return f'"{Path(sys.argv[0]).resolve()}"'
 
+
+def _unquote_run_value(value: object) -> str:
+    """A Run value with its surrounding quotes removed (or '' if not a string)."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        text = text[1:-1]
+    return text
+
+
+def _same_startup_executable(entry: object, expected: str) -> bool:
+    """Whether two Run values name the same executable path.
+
+    Quoting, case, separator and 8.3-vs-long spelling are irrelevant on
+    Windows; the portable Run value name is shared by every portable copy, so
+    an entry naming a different path belongs to another copy. A path whose
+    identity cannot be established compares as different (conservative: an
+    unknown entry is never deleted as "ours").
+    """
+    if not isinstance(entry, str):
+        return False
+
+    left, right = _unquote_run_value(entry), _unquote_run_value(expected)
+    if not left or not right:
+        return False
+    if os.path.normcase(os.path.normpath(left)) == \
+            os.path.normcase(os.path.normpath(right)):
+        return True
+    # Resolving realpath turns a 16-bit 8.3 spelling into its long form when
+    # the file exists; it never raises, so a missing path just stays unequal.
+    try:
+        if os.path.normcase(os.path.realpath(left)) == \
+                os.path.normcase(os.path.realpath(right)):
+            return True
+    except OSError:
+        pass
+    # Same file identity when both exist IN THE SAME FOLDER (case/8.3
+    # aliases); a hard link in another folder names that copy's path, not ours.
+    try:
+        if os.path.normcase(os.path.realpath(os.path.dirname(left))) != \
+                os.path.normcase(os.path.realpath(os.path.dirname(right))):
+            return False
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
+def _startup_entry_names_a_live_copy(entry: object, expected: str) -> bool:
+    """Whether a shared portable Run entry points at another existing copy.
+
+    Automatic ON reconciliation may repair this copy's own entry (spelling
+    drift) or a stale path (a moved stick), but must not reassign an entry
+    that names a live executable of a different copy - only the user's
+    explicit toggle does that. A missing path is stale, not another owner.
+    """
+    if _same_startup_executable(entry, expected):
+        return False
+    target = _unquote_run_value(entry)
+    if not target:
+        return False
+    try:
+        return os.path.isfile(target)
+    except OSError:
+        return False
+
 # Test hook for the holiday updater: pretend the local store has this data
 # version instead of the real one. Set to 0 to force the updater to see the
 # remote file (currently version 140500) as newer and apply it.
@@ -222,9 +290,13 @@ class SystemTrayIcon(QSystemTrayIcon):
 
     def __init__(self, settings: Optional[JsonSettings] = None,
                  startup_registry: Optional[StartupRegistry] = None,
-                 theme_backend: Optional[WindowsThemeBackend] = None):
+                 theme_backend: Optional[WindowsThemeBackend] = None,
+                 launched_by_updater: bool = False):
         super().__init__()
         self.settings = settings if settings is not None else JsonSettings()
+        # An updater-launched successor has a bounded readiness deadline; its
+        # boot reconciliation must not wait on another copy's autostart lock.
+        self._launched_by_updater = launched_by_updater
         # Every autostart registry operation goes through this seam, so the
         # policy below can be driven against an in-memory backend in tests
         # without touching the real HKCU hive.
@@ -565,6 +637,10 @@ class SystemTrayIcon(QSystemTrayIcon):
         # evaluate re-reads the clock through the same seam the firing and
         # born-ack verdicts use, so all three agree on the new time.
         self._evaluate_reminders()
+        # A jumped clock also moves the row-level day verdicts (countdown,
+        # expired/spent) an open manager shows, and an ack/snooze write only
+        # refreshes on change.
+        self._refresh_event_manager()
         if self.calendar_widget:
             self.calendar_widget.go_to_today()
         self.update_tray_icon(force=True)
@@ -914,7 +990,8 @@ class SystemTrayIcon(QSystemTrayIcon):
                 logger.info(
                     f"Update {version} is already downloaded and verified; "
                     f"offering the apply alone.")
-                self._offer_apply(ready_payload, version)
+                self._offer_apply(ready_payload, version,
+                          expected_sha256=sha256)
                 return
             # Themed three-way ask (the stock QMessageBox ignored the palette):
             # download = accent, ignore = red (it silences this version),
@@ -1040,7 +1117,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         reused = self._verified_payload(asset_url, sha256)
         if reused:
             logger.info(f"Update for {version} already downloaded and verified: {reused}")
-            self._on_update_downloaded(reused, version)
+            self._on_update_downloaded(reused, version, sha256)
             return
         # Parked for the failure card's retry: the same release, its URL and
         # digest, so a retry asks no question the round has already answered.
@@ -1072,9 +1149,11 @@ class SystemTrayIcon(QSystemTrayIcon):
         if not self.update_checker.download_update(asset_url, destination, sha256, version):
             # Defense in depth: the dialog opened here has no download behind it
             # and would freeze on screen if the guard ever races, so it is never
-            # left orphaned.
+            # left orphaned. A synchronous failure may already have replaced it
+            # with a retry's new card, so close only the card this call opened.
             logger.warning("Update download request rejected; a download is already in progress.")
-            self._close_download_dialog()
+            if self._download_dialog is dialog:
+                self._close_download_dialog()
 
     def _on_download_progress(self, received: int, total: int):
         self._download_progress = (received, total)
@@ -1166,6 +1245,11 @@ class SystemTrayIcon(QSystemTrayIcon):
             # dismiss() skips the overridden reject(), so closing after a SUCCESS
             # or a failure neither re-emits `canceled` nor asks for a bubble.
             dialog.dismiss()
+            # Every end of the card (success, failure, user cancel) funnels
+            # here, so its native widgets are released at the next event-loop
+            # turn - the pinned wrapper stays behind as the inert shell
+            # pin_dialog_wrappers keeps for the teardown sweep.
+            dialog.deleteLater()
 
     def _hide_download_bubble(self):
         """Take the collapsed download's bubble down for good."""
@@ -1176,7 +1260,8 @@ class SystemTrayIcon(QSystemTrayIcon):
         bubble.hide()
         bubble.deleteLater()
 
-    def _on_update_downloaded(self, path: str, version: str):
+    def _on_update_downloaded(self, path: str, version: str,
+                              expected_sha256: str = ""):
         """Close the progress card and hand the verified file to its flavor.
 
         An installed copy asks before running the installer, and the
@@ -1184,12 +1269,16 @@ class SystemTrayIcon(QSystemTrayIcon):
         leaves the verified file where it stands (logged), so a later run is
         still possible. A portable copy never takes the installer path at
         all - the zip opened as an "installer" is just a viewer over an
-        archive - and offers the updater staging instead.
+        archive - and offers the updater staging instead. The release's
+        expected sha256 travels with the file so staging compares the zip
+        against the trusted offer digest rather than trusting the file.
         """
         self._close_download_dialog()
-        self._offer_apply(path, version)
+        self._offer_apply(path, version,
+                          expected_sha256=expected_sha256)
 
-    def _offer_apply(self, path: str, version: str):
+    def _offer_apply(self, path: str, version: str,
+                     expected_sha256: str = ""):
         """The flavor's apply ask, and the act it guards.
 
         One wording for both arrivals: the card names the version and asks
@@ -1198,7 +1287,7 @@ class SystemTrayIcon(QSystemTrayIcon):
         read - it is the same verified file either way.
         """
         if APP_CONFIG.IS_PORTABLE_BUILD:
-            self._offer_portable_apply(path, version)
+            self._offer_portable_apply(path, version, expected_sha256)
             return
         # Remember what this file is FOR before asking: the first boot
         # already running that version is the install's proof and deletes
@@ -1219,16 +1308,20 @@ class SystemTrayIcon(QSystemTrayIcon):
         else:
             logger.info(f"Installer saved to {path}")
 
-    def _offer_portable_apply(self, zip_path: str, version: str):
+    def _offer_portable_apply(self, zip_path: str, version: str,
+                              expected_sha256: str = ""):
         """The portable half of a verified payload: user ask, stage, launch,
         quit - in that order, and only that far.
 
         The ask names the version so a declined apply is an informed no; the
         zip stays where the download left it and a later offer re-verifies it
-        by digest. Staging failures (missing updater exe, locked temp copy,
-        record write, launch refusal) surface here and the app STAYS
-        running: quitting is step four, after the OS accepted the launch -
-        from then on the updater owns the swap and this process only dies.
+        by digest. The release label may carry a suffix; the bundle target
+        recorded for the updater must be the numeric version resource, so the
+        numeric base is derived and validated before the ask.
+        Staging failures (missing updater exe, locked temp copy, record write,
+        launch refusal) surface here and the app STAYS running: quitting is
+        step four, after the OS accepted the launch - from then on the updater
+        owns the swap and this process only dies.
         """
         blocked = self._temp_folder_refusal()
         if blocked:
@@ -1237,6 +1330,27 @@ class SystemTrayIcon(QSystemTrayIcon):
                 "machine's temp dir, so a swap there would be thrown away.",
                 APP_CONFIG.APP_DIR)
             self._notify_temp_folder_refusal(blocked, PORTABLE_APPLY_NOTICE_KEY)
+            return
+        numeric_base = str(version).strip().lstrip("vV ").split("-", 1)[0]
+        target_version = normalize_version(numeric_base)
+        if target_version is None:
+            detail = f"نسخه بسته قابل تشخیص نیست: {version}"
+        elif not version_fits_file_resource(target_version):
+            # Every component of a Windows version resource is a 16-bit
+            # word; a target with a larger part can never match the staged
+            # exe's resource, so refuse before asking/staging/quit.
+            detail = f"نسخه بسته قابل پشتیبانی نیست: {version}"
+        else:
+            detail = None
+        if detail is not None:
+            logger.error(
+                "Portable update refused: release label %r has no usable "
+                "numeric bundle version (%s).", version, target_version)
+            ConfirmDialog.notify(
+                None, "بروزرسانی", "بروزرسانی اعمال نشد.",
+                detail=detail,
+                danger=True, glyph=APP_CONFIG.FAS.FA_CIRCLE_EXCLAMATION,
+                screen=self._tray_screen())
             return
         apply_requested = ConfirmDialog.ask(
             None, "بروزرسانی آماده است",
@@ -1249,8 +1363,8 @@ class SystemTrayIcon(QSystemTrayIcon):
             return
         try:
             portable_update.stage_and_launch(
-                Path(APP_CONFIG.APP_DIR), Path(zip_path), version,
-                APP_CONFIG.APP_VERSION)
+                Path(APP_CONFIG.APP_DIR), Path(zip_path), target_version,
+                expected_sha256, APP_CONFIG.APP_VERSION)
         except portable_update.PortableApplyError as e:
             # The log keeps the technical fact (paths, errno text); the user
             # hears only the Persian sentence the module owns.
@@ -1658,6 +1772,14 @@ class SystemTrayIcon(QSystemTrayIcon):
 
     # --- reminders -------------------------------------------------------------------
 
+    def _reminder_card_clock(self) -> datetime.datetime:
+        """Trampoline the card's custom-snooze strip reads per validation.
+
+        Calls the one ``_reminder_now`` seam on every read instead of binding
+        it once, so an injected or patched clock moves an open strip's
+        verdict with the app clock."""
+        return self._reminder_now()
+
     def _reminder_now(self) -> datetime.datetime:
         """The naive local clock the reminder engine reads.
 
@@ -1814,10 +1936,13 @@ class SystemTrayIcon(QSystemTrayIcon):
         read the store reflect: the manager row's greying rides this list,
         so an ack or a prune re-renders an open manager the same way a
         store change would."""
-        if acked == self._read_acked_reminders():
+        key = APP_CONFIG.REMINDERS_ACKED_SETTING_KEY
+        changed = acked != self._read_acked_reminders()
+        if not changed and not self.settings.has_pending_write(key):
             return
-        self.settings.setValue(APP_CONFIG.REMINDERS_ACKED_SETTING_KEY, acked)
-        self._refresh_event_manager()
+        self.settings.setValue(key, acked)
+        if changed:
+            self._refresh_event_manager()
 
     def reminder_acked_ids(self) -> List[str]:
         """The stored ack ids for surfaces that read them (the manager
@@ -1877,6 +2002,10 @@ class SystemTrayIcon(QSystemTrayIcon):
                 until = datetime.datetime.fromisoformat(raw_until)
             except ValueError:
                 continue
+            if until.tzinfo is not None:
+                # Reminder clocks are naive local datetimes; an aware value
+                # (a hand-edited file) cannot be compared with ``now``.
+                continue
             cleaned[id_text] = until
         return cleaned
 
@@ -1888,10 +2017,12 @@ class SystemTrayIcon(QSystemTrayIcon):
         list's reason verbatim. The comparison is against the same
         shape-cleaned read the map came from, so a pristine store stays
         silent and a dirty one converges with its first real change."""
-        if snoozes == self._read_snoozes():
+        key = APP_CONFIG.REMINDERS_SNOOZE_SETTING_KEY
+        if snoozes == self._read_snoozes() \
+                and not self.settings.has_pending_write(key):
             return
         self.settings.setValue(
-            APP_CONFIG.REMINDERS_SNOOZE_SETTING_KEY,
+            key,
             {value: until.isoformat() for value, until in snoozes.items()})
 
     def _snooze_reminder(self, ack_ids: list, kind: str,
@@ -1942,7 +2073,12 @@ class SystemTrayIcon(QSystemTrayIcon):
         if is_custom:
             if target is None:
                 # The clock is the user's to name, so the card itself turns
-                # into the strip - no dialog, no second surface to find.
+                # into the strip - no dialog, no second surface to find. The
+                # menu defers its signal, so the minute can cross the last
+                # clock the occurrence allows while the menu closes; refuse
+                # that stale choice instead of opening a refused strip.
+                if not custom_snooze_available(row.occurrence, now):
+                    return
                 self.reminder_card.begin_custom_snooze(
                     ids, row.occurrence, now, row.fire_at.strftime("%H:%M"))
                 return
@@ -1992,25 +2128,29 @@ class SystemTrayIcon(QSystemTrayIcon):
         self.reminder_card.begin_snooze_confirmation(until, now, ids)
         self._evaluate_reminders()
 
-    def _undo_snooze(self, ack_ids: list) -> None:
+    def _undo_snooze(self, ack_ids: list,
+                     until: Optional[datetime.datetime] = None) -> None:
         """The confirmation line's «بازگردانی»: lift the deferral the ask
         named and let the row walk back in now.
 
-        The ask re-checks the store (the ``ask_is_stale`` rule): only ids
-        still snoozed are lifted - an edit or a second snooze round may
-        have consumed the line's facts while it showed - and nothing to
-        lift changes nothing, the card already empty and closed. Lifting
-        writes the resurface time AS now: the evaluate's own prune then
-        releases the ids and hands them to the card as resurfaced rows, so
-        the walk-back is the same user's-own-act presentation a spent
-        snooze gets - no «گذشته» tag. The restored row is silent because
-        the user asked for it; other newly due rows still ping. A deleted
-        event's lift is pure cleanup: the entry
-        leaves the store and no row walks back."""
-        if not ack_ids or self.reminder_card is None:
+        The ask re-checks the store against the exact resurface time the
+        line confirmed (the ``ask_is_stale`` rule): only ids still snoozed
+        to that same ``until`` are lifted - an edit, a newer snooze under
+        the same ids, or its own resurface while the line showed leaves
+        nothing matching, and the stale line closes instead of clearing a
+        newer deferral. Nothing to lift changes nothing, the card already
+        empty and closed. Lifting writes the resurface time AS now: the
+        evaluate's own prune then releases the ids and hands them to the
+        card as resurfaced rows, so the walk-back is the same user's-own-act
+        presentation a spent snooze gets - no «گذشته» tag. The restored row
+        is silent because the user asked for it; other newly due rows still
+        ping. A deleted event's lift is pure cleanup: the entry leaves the
+        store and no row walks back."""
+        if not ack_ids or until is None or self.reminder_card is None:
             return
         stored = self._read_snoozes()
-        liftable = [value for value in ack_ids if value in stored]
+        liftable = [value for value in ack_ids
+                    if value in stored and stored[value] == until]
         if not liftable:
             # Nothing to lift: the line's facts were consumed while it
             # showed, so it closes instead of carrying a dead link.
@@ -2047,6 +2187,9 @@ class SystemTrayIcon(QSystemTrayIcon):
         # The anchor is the controller's: the card's own height fit lands
         # through the same one-geometry call the repositioning uses.
         card.set_anchor(self._apply_reminder_card_geometry)
+        # The open custom-snooze strip re-validates against the app's live
+        # reminder clock rather than the minute it was opened in.
+        card.set_clock_provider(self._reminder_card_clock)
         card.jump_requested.connect(self._jump_to_reminder_date)
         card.acknowledge_requested.connect(self._ack_reminder_ids)
         card.snooze_requested.connect(self._snooze_reminder)
@@ -2543,21 +2686,66 @@ class SystemTrayIcon(QSystemTrayIcon):
                 popup.hide()
                 popup.setAttribute(without_activating, was_set)
 
-    def _set_startup_registry(self, enable: bool) -> bool:
+    def _set_startup_registry(self, enable: bool,
+                              wait_s: Optional[float] = None,
+                              preserve_other_copy: bool = False) -> bool:
         """Write/remove the autostart Run key; True only when the registry now
-        matches ``enable`` (the UI setting is only updated after this succeeds)."""
+        matches ``enable`` (the UI setting is only updated after this succeeds).
+
+        Every portable copy on the host shares one Run value name, so the
+        read-check-write/delete sequence runs under a host-wide lock keyed by
+        that name: two copies must never interleave an ownership read with
+        each other's write or delete. A lock that cannot be acquired (busy
+        past the bounded wait, or unusable) refuses the operation honestly
+        (False); a registry error inside the lock still propagates.
+        ``preserve_other_copy`` is the automatic ON reconciliation: the
+        ownership check and conditional write happen inside the lock, so an
+        entry another copy published after an earlier read is still kept.
+        """
         if not sys.platform.startswith('win'):
             logger.warning("Auto-start is only supported on Windows.")
             return False
+        try:
+            with autostart_run_lock(APP_CONFIG.AUTOSTART_RUN_VALUE_NAME,
+                                    wait_s=wait_s):
+                return self._apply_startup_registry(enable,
+                                                    preserve_other_copy)
+        except AutostartBusyError as e:
+            logger.warning("Autostart Run-entry operation refused (%s); "
+                           "leaving the registry unchanged.", e)
+            return False
+
+    def _apply_startup_registry(self, enable: bool,
+                                preserve_other_copy: bool = False) -> bool:
+        executable_path = _startup_executable_value()
         if enable:
+            if preserve_other_copy and APP_CONFIG.IS_PORTABLE_BUILD:
+                current_value = self.startup_registry.read()
+                if (current_value is not None
+                        and _startup_entry_names_a_live_copy(
+                            current_value, executable_path)):
+                    logger.info("Startup Run entry belongs to another "
+                                "portable copy; leaving it in place (toggle "
+                                "this copy's autostart to reassign it).")
+                    return True
             # The path must be quoted to support spaces when the app is frozen
             # or installed in Program Files.
-            executable_path = _startup_executable_value()
             if not self.startup_registry.write(executable_path):
                 logger.error(f"Could not write the startup registry key ({RUN_KEY_PATH}).")
                 return False
             logger.info(f"Set startup registry key to: {executable_path}")
             return True
+        if APP_CONFIG.IS_PORTABLE_BUILD:
+            current_value = self.startup_registry.read()
+            if (current_value is not None
+                    and not _same_startup_executable(
+                        current_value, _startup_executable_value())):
+                # The portable Run value name is shared by every portable
+                # copy; an entry pointing at another copy belongs to it, so
+                # this copy's OFF must leave the entry alone. The registry
+                # already agrees for this copy.
+                logger.info("Startup Run entry belongs to another portable copy; leaving it in place.")
+                return True
         if not self.startup_registry.delete():
             logger.warning("Could not remove startup key (it may not exist).")
             return False
@@ -2565,17 +2753,6 @@ class SystemTrayIcon(QSystemTrayIcon):
         # says both: a stale entry left by a failed delete is still healable.
         logger.info("Startup registry key removed (or already absent).")
         return True
-
-    def _startup_entry_exists(self) -> bool:
-        """True when the HKCU Run key currently holds a ShamsiTray value.
-
-        Read-only probe used to reconcile a disabled preference with a stale
-        entry; unknown states (unreadable registry) conservatively report False
-        so healing never fights a registry it cannot read.
-        """
-        if not sys.platform.startswith('win'):
-            return False
-        return self.startup_registry.read() is not None
 
     def _toggle_open_at_boot(self, checked: bool):
         # The application setting and the menu checkbox may only claim the new
@@ -2607,10 +2784,18 @@ class SystemTrayIcon(QSystemTrayIcon):
           entry (e.g. left behind by a failed delete once) is healed away so
           Windows and the app agree.
         - Existing preference ON: the Run value is validated to point at this
-          executable and re-applied when it drifted.
+          executable and re-applied when it drifted. On a portable copy an
+          entry naming another copy's LIVE executable is left in place (only
+          the user's explicit toggle reassigns the shared value name); a
+          missing entry or a stale path of a moved copy is repaired.
         """
         if not sys.platform.startswith('win'):
             return
+        # An updater-launched successor must reach its readiness signal before
+        # the updater's launch-confirm window closes, so its reconciliation
+        # never waits on another copy's autostart lock; a busy lock defers the
+        # reconcile to the next launch.
+        wait_s = 0.0 if self._launched_by_updater else None
         if not self._autostart_pref_exists:
             # The first-run default is flavor-scoped: an installed copy opens
             # the Run entry ON, a portable copy stays OFF (see config). The
@@ -2621,7 +2806,7 @@ class SystemTrayIcon(QSystemTrayIcon):
             default = APP_CONFIG.AUTOSTART_FIRST_RUN_DEFAULT
             logger.info(f"No autostart preference saved yet; applying the "
                         f"first-run default ({'enabled' if default else 'disabled'}).")
-            if self._set_startup_registry(default):
+            if self._set_startup_registry(default, wait_s=wait_s):
                 self.is_open_at_login = default
                 self.settings.setValue(APP_CONFIG.AUTO_START_SETTING_KEY, default)
             else:
@@ -2632,10 +2817,16 @@ class SystemTrayIcon(QSystemTrayIcon):
                 logger.error("Autostart registry update failed; preference left unset and shown as disabled.")
             return
         if not self.is_open_at_login:
-            # Existing explicit OFF: remain OFF. Only heal a stale Run entry.
-            if self._startup_entry_exists():
+            # Existing explicit OFF: remain OFF. Only heal a stale Run entry;
+            # for a portable copy the shared value name means another copy's
+            # entry is not ours to delete - only an entry naming this copy.
+            current_value = self.startup_registry.read()
+            if current_value is not None and (
+                    not APP_CONFIG.IS_PORTABLE_BUILD
+                    or _same_startup_executable(
+                        current_value, _startup_executable_value())):
                 logger.warning("Startup Run entry exists despite a disabled preference; removing it.")
-                self._set_startup_registry(False)
+                self._set_startup_registry(False, wait_s=wait_s)
             return
         logger.info("Validating startup registry key...")
         expected_value = _startup_executable_value()
@@ -2648,7 +2839,12 @@ class SystemTrayIcon(QSystemTrayIcon):
         else:
             logger.warning(f"Startup registry key is incorrect. Found: '{current_value}', Expected: '{expected_value}'")
         logger.info("Re-applying startup registry key.")
-        self._set_startup_registry(True)
+        # The ownership check and conditional write run together under the
+        # autostart mutation lock, so an entry another portable copy
+        # published after the read above is never overwritten. An explicit
+        # toggle still reassigns the shared entry.
+        self._set_startup_registry(True, wait_s=wait_s,
+                                   preserve_other_copy=True)
 
     def _run_menu_deferral(self):
         """Run the callback the tray menu's close-then-open deferral parked

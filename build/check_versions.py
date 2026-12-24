@@ -37,18 +37,19 @@ def _label(path: Path) -> str:
     return path.relative_to(ROOT).as_posix()
 
 
-def _read_release_file(path: Path, errors: list, required: str) -> str:
-    """A release-file read that turns a missing file into one loud error.
+def _read_release_file(path: Path, errors: list, required: str) -> str | None:
+    """A release-file read that turns an unreadable file into one loud error.
 
-    ``required`` names the token the parser reports when the file is merely
-    unreadable-content: a missing file reports once, never twice.
+    Returns None only when the read failed (an error was recorded); an
+    existing but empty file returns "" so its missing declarations are each
+    reported by the checkers below rather than being mistaken for absence.
     """
     try:
         return read(path)
     except OSError:
         errors.append(f"{_label(path)}: file is missing (needed to compare "
                       f"its {required})")
-        return ""
+        return None
 
 
 def app_version() -> str:
@@ -68,43 +69,41 @@ def _string_value(text: str, name: str) -> str:
 
 
 def _tuple_value(text: str, name: str) -> str:
-    """The ``name=(a, b, c, d)`` body as ``a.b.c.d``, '' when absent.
-
-    The binary tuple is the half PyInstaller actually stamps into the exe, so
-    it is the half Windows, the installer and the packager's read-back see; a
-    file whose strings were bumped alone passes a strings-only gate and then
-    fails the packaging, or ships from the installer flow unstamped.
-    """
+    """The ``FixedFileInfo(name=(a, b, c, d))`` value as ``a.b.c.d``."""
     match = re.search(
-        rf"{name}\s*=\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)",
+        r"\b" + name + r"\s*=\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)",
         text)
-    return ".".join(match.groups()) if match else ""
+    if not match:
+        return ""
+    return ".".join(match.groups())
 
 
 def check_details_file(text: str, source_name: str, four_expected: str,
-                       errors: list, file_missing: bool) -> None:
-    """Both halves of one version resource file.
+                       errors: list, file_unreadable: bool) -> None:
+    """The version resource's tuples and strings, checked against the app.
 
-    A version resource carries the same version twice - the ``FileVersion``/
-    ``ProductVersion`` strings a user reads in Properties, and the
-    ``filevers``/``prodvers`` tuples PyInstaller stamps as the binary
-    resource - so all four are compared against ``four_expected``. A file-level
-    missing error was already recorded, so a missing file double-reports
-    nothing here.
+    Prints every value (or ``(missing)``) and records every mismatch against
+    ``four_expected``; an unreadable file already recorded its single error,
+    so nothing is reported twice for it. An existing empty file is NOT
+    unreadable: every missing declaration is reported here.
     """
-    checks = (
-        ("FileVersion", _string_value),
-        ("ProductVersion", _string_value),
-        ("filevers", _tuple_value),
-        ("prodvers", _tuple_value),
-    )
-    for name, reader in checks:
-        value = reader(text, name)
+    if file_unreadable:
+        for label in ("filevers", "prodvers", "FileVersion", "ProductVersion"):
+            print(f"{source_name} {label}".ljust(40) + ": (missing)")
+        return
+    for name in ("filevers", "prodvers"):
+        value = _tuple_value(text, name)
         print(f"{source_name} {name}".ljust(40) + f": {value or '(missing)'}")
-        if file_missing:
-            continue
         if not value:
-            errors.append(f"{source_name}: {name} not found")
+            errors.append(f"{source_name}: {name} FixedFileInfo not found")
+        elif value != four_expected:
+            errors.append(f"{source_name}: {name} {value!r} != "
+                          f"{four_expected!r} (from APP_VERSION)")
+    for name in ("FileVersion", "ProductVersion"):
+        value = _string_value(text, name)
+        print(f"{source_name} {name}".ljust(40) + f": {value or '(missing)'}")
+        if not value:
+            errors.append(f"{source_name}: {name} StringStruct not found")
         elif value != four_expected:
             errors.append(f"{source_name}: {name} {value!r} != "
                           f"{four_expected!r} (from APP_VERSION)")
@@ -124,7 +123,7 @@ def check_versions() -> int:
         required="FileVersion")
 
     app_version_ = ""
-    if config_text:
+    if config_text is not None:
         match = re.search(APP_VERSION_PATTERN, config_text)
         if not match:
             errors.append("src/config.py: APP_VERSION not found")
@@ -132,7 +131,7 @@ def check_versions() -> int:
             app_version_ = match.group(1)
 
     iss_version = ""
-    if iss_text:
+    if iss_text is not None:
         match = re.search(r'#define\s+MyAppVersion\s+"(\d+\.\d+\.\d+)"',
                           iss_text)
         if not match:
@@ -145,9 +144,10 @@ def check_versions() -> int:
     print(f"src/config.py APP_VERSION        : {app_version_ or '(missing)'}")
     print(f"build/SetupScript.iss MyAppVersion: {iss_version or '(missing)'}")
     check_details_file(details_text, "build/details.txt", expected_four,
-                       errors, file_missing=not details_text)
+                       errors, file_unreadable=details_text is None)
     check_details_file(updater_text, "build/updater_details.txt",
-                       expected_four, errors, file_missing=not updater_text)
+                       expected_four, errors,
+                       file_unreadable=updater_text is None)
     print()
 
     if app_version_ and iss_version != app_version_:

@@ -21,7 +21,7 @@ from utils.ui_helpers import contrast_ratio
 from ui.windows.base_window import BaseFramelessWindow
 from ui.windows.calendar_window import PersianCalendarWidget
 from ui.widgets.confirm_card import ConfirmCard
-from ui.widgets.confirm_dialog import ConfirmDialog
+from ui.widgets.confirm_dialog import ConfirmDialog, _DIALOG_WRAPPERS
 from ui.widgets.confirm_overlay import ConfirmOverlay
 from ui.widgets.reminder_card import countdown_text
 from ui.widgets.tooltip import CustomTooltip
@@ -254,8 +254,9 @@ def test_manager_search_answers_a_spaced_spelling_of_the_stored_word(manager):
     manager.controller.user_events["1404-05-05"] = {
         "text": "امروز نمی شود", "recurrence": "none",
         "remove_after_finish": False}
-    manager.search_input.setText("نمی‌شود")
-    _settle_search()
+    # The query is already the reverse spelling: re-setting it would not start
+    # the search timer, so rebuild the rows directly.
+    manager.refresh_list()
     assert manager.rows_layout.count() - 1 == 1
 
 
@@ -271,6 +272,17 @@ def test_manager_search_also_matches_the_date_label(manager):
     manager.search_input.setText("1404")
     _settle_search()
     assert manager.rows_layout.count() - 1 == 1
+
+
+def test_manager_search_matches_a_date_plus_its_month_name(manager):
+    """The whitespace fold spans the date/month gap: a query naming the date
+    and its month finds the event, while date-only and month-only still do."""
+    manager.controller.user_events["1405-07-01"] = {
+        "text": "جلسه", "recurrence": "none", "remove_after_finish": False}
+    for query in ("۱۴۰۵/۰۷/۰۱ مهر", "۱۴۰۵/۰۷/۰۱", "مهر"):
+        manager.search_input.setText(query)
+        _settle_search()
+        assert manager.rows_layout.count() - 1 == 1, query
 
 
 def test_manager_count_label_counts_the_hidden_past_filter(manager):
@@ -630,6 +642,59 @@ def test_manager_moving_the_date_reanchors_the_event(manager):
     manager._on_edit_saved("پایان ماه", RECURRENCE_MONTHLY, False, None)
 
     assert list(manager.user_events) == ["0000-00-15"]
+
+
+def test_manager_edit_preserves_an_imported_reminder(manager):
+    """A text-only edit saves the event's reminder through the whole-record
+    upsert and disk write."""
+    import json
+    reminder = {"days_before": 2, "time": "09:00"}
+    manager.user_events["1405-09-01"] = {
+        "text": "دارو", "recurrence": RECURRENCE_NONE,
+        "remove_after_finish": False, "reminder": reminder,
+    }
+    manager._on_edit_requested("1405-09-01")
+    manager._on_edit_saved("داروی جدید", RECURRENCE_NONE, False, reminder)
+
+    saved = json.loads(APP_CONFIG.USER_EVENTS_FILE_PATH.read_text(encoding="utf-8"))
+    entry = saved["events"]["1405-09-01"]
+    assert entry["text"] == "داروی جدید"
+    assert entry["reminder"] == reminder
+
+
+def test_manager_recurrence_change_keeps_the_events_own_reminder(manager):
+    reminder = {"days_before": 0, "time": "18:30", "daily": True}
+    manager.user_events["1405-08-01"] = {
+        "text": "یادآوری", "recurrence": RECURRENCE_NONE,
+        "remove_after_finish": False, "reminder": reminder,
+    }
+    manager._on_edit_requested("1405-08-01")
+    manager._on_edit_saved("یادآوری", RECURRENCE_YEARLY, False, reminder)
+
+    assert list(manager.user_events) == ["0000-08-01"]
+    assert manager.user_events["0000-08-01"]["reminder"] == reminder
+
+
+def test_manager_move_keeps_the_source_reminder_not_the_replaced_events(manager, monkeypatch):
+    """Moving onto a reminded event replaces it; the surviving entry carries
+    the edited event's reminder, never the collision target's."""
+    monkeypatch.setattr(manager, "_confirm_replace", lambda keys: True)
+    source_reminder = {"days_before": 5, "time": "08:00"}
+    manager.user_events["0000-08-01"] = {
+        "text": "هدف", "recurrence": RECURRENCE_YEARLY,
+        "remove_after_finish": False,
+        "reminder": {"days_before": 1, "time": "10:00"},
+    }
+    manager.user_events["1405-09-01"] = {
+        "text": "منبع", "recurrence": RECURRENCE_NONE,
+        "remove_after_finish": False, "reminder": source_reminder,
+    }
+    manager._on_edit_requested("1405-09-01")
+    manager.event_input_widget.event_date = lambda: jdatetime.date(1405, 8, 1)
+    manager._on_edit_saved("منبع", RECURRENCE_NONE, False, source_reminder)
+
+    assert list(manager.user_events) == ["1405-08-01"]
+    assert manager.user_events["1405-08-01"]["reminder"] == source_reminder
 
 
 def test_event_date_labels():
@@ -1458,6 +1523,23 @@ def test_holiday_viewer_summary_sits_on_a_distinct_chip():
     window.close()
 
 
+def test_holiday_viewer_stepper_ring_clears_its_own_field_fill(qtbot, monkeypatch):
+    """The year steppers draw on INPUT_BG, so their ring must clear that
+    fill as well as the window ground: a ground that accepts both inks while
+    the fill rejects one must pick the ink that clears both."""
+    palette = dict(APP_CONFIG.get_current_palette())
+    palette["BACKGROUND_COLOR"] = "#757575"
+    palette["INPUT_BG_COLOR"] = "#ffffff"
+    monkeypatch.setattr(type(APP_CONFIG), "current_palette", palette)
+    window = HolidayViewerWindow({1403: {(1, 1): ["عید"]}})
+    qtbot.addWidget(window)
+    sheet = window.prev_year_btn.styleSheet()
+    ink = QColor(sheet.split('keyboardFocused="true"]:focus', 1)[1]
+                 .split("border-color:", 1)[1].split(";", 1)[0].strip())
+    assert contrast_ratio(ink, QColor(palette["BACKGROUND_COLOR"])) >= 4.5
+    assert contrast_ratio(ink, QColor(palette["INPUT_BG_COLOR"])) >= 1.5
+
+
 def test_summary_accent_reads_against_the_chip_fill():
     """The printed numbers read against the chip's own INPUT_BG fill, not the
     window behind it: the raw dark accent is ~2.5:1 on that fill, and a
@@ -1805,17 +1887,31 @@ def test_confirm_dialog_static_flows_go_through_the_shared_tail(qtbot, monkeypat
     The sizing/centering tail used to be duplicated per flow, so a change to
     how dialogs are shown could land in one flow and silently miss another -
     or in a hand-built dialog that has to keep its own reference (the update
-    popup). exec_centered() is that single tail."""
+    popup). exec_centered() is that single tail.
+
+    The dialogs must also land in the app-level pin list: that list IS the
+    exit-crash protection, and the suite's hold fixture deliberately keeps
+    clear of pinned dialogs, so asserting it here is the only thing that
+    catches ask/choose/notify dropping their pin_dialog_wrappers call."""
     calls = []
+    built = []
+    real_init = ConfirmDialog.__init__
+
+    def tracking_init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        built.append(self)
 
     def fake_exec_centered(self, parent=None, screen=None):
         calls.append(parent)
         return int(QDialog.DialogCode.Accepted)
 
+    monkeypatch.setattr(ConfirmDialog, "__init__", tracking_init)
     monkeypatch.setattr(ConfirmDialog, "exec_centered", fake_exec_centered)
     assert ConfirmDialog.ask(None, "ت", "م") is True
     ConfirmDialog.choose(None, "ت", "م", actions=[("یک", "accent")])
-    assert calls == [None, None]
+    ConfirmDialog.notify(None, "ت", "م", key="test/notice")
+    assert calls == [None, None, None]
+    assert built and all(d in _DIALOG_WRAPPERS for d in built)
 
 
 def test_confirm_dialog_modality_follows_the_parent(qtbot):
@@ -3964,6 +4060,16 @@ def test_a_replaced_notice_re_words_its_caption_the_same_way(qtbot):
     dialog.apply_notice("جدید", "متن تازه", button_text="صفحه Releases")
     assert dialog.buttons[0].text() == f"{RLI}صفحه Releases{PDI}"
     assert dialog.buttons[0].accessibleName() == "صفحه Releases"
+
+
+def test_a_replaced_notice_records_its_current_logical_caption(qtbot):
+    """Clicking a re-worded notice answers with the replacement's logical
+    caption, not the one the button was constructed with."""
+    dialog = ConfirmDialog(None, "قدیمی", "متن", actions=[("باشه", "accent")])
+    qtbot.addWidget(dialog)
+    dialog.apply_notice("جدید", "متن تازه", button_text="صفحه Releases")
+    QTest.mouseClick(dialog.buttons[0], Qt.MouseButton.LeftButton)
+    assert dialog.choice == "صفحه Releases"
 
 
 def test_confirm_dialog_choose_returns_none_when_dismissed(qtbot, monkeypatch):

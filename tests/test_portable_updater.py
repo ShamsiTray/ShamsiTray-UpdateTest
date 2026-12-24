@@ -10,7 +10,9 @@ the version reader and the process-wait seam.
 """
 import json
 import os
-import tempfile
+import shutil
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -46,14 +48,35 @@ class FakeProc:
     """subprocess.Popen stand-in whose poll() answers instantly.
 
     ``rc=None`` keeps the process "running" for the confirm window; a set
-    rc is returned at the first poll, so no time is burned.
+    rc is returned at the first poll, so no time is burned. The harness's
+    ``_popen`` writes the readiness file for a healthy launch unless
+    ``signals_ready`` is False (the "survived but never confirmed" boot).
     """
 
-    def __init__(self, rc=None):
+    def __init__(self, rc=None, signals_ready=True):
         self.rc = rc
+        self.signals_ready = signals_ready
+        self.terminated = False
+        self.killed = False
 
     def poll(self):
         return self.rc
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        return self.rc if self.rc is not None else 0
+
+
+class StuckProc(FakeProc):
+    """A boot whose terminate/kill never yields a confirmed exit."""
+
+    def wait(self, timeout=None):
+        raise subprocess.TimeoutExpired("ShamsiTray.exe", timeout or 0)
 
 
 class Harness:
@@ -74,7 +97,8 @@ class Harness:
             "target_version": TARGET,
             "zip_sha256": "",
             "zip_path": "",
-            "updater_temp_path": str(tmp_path / "updater-copy.exe"),
+            "updater_temp_path": str(tmp_path / f"{pc.TEMP_COPY_STEM}-"
+                                      f"{pc.app_identity_digest(self.app_dir)}.exe"),
             "attempts": 0,
             "pid": 999_999_999,
         }
@@ -155,6 +179,8 @@ class Harness:
         monkeypatch.setattr(um, "LAUNCH_CONFIRM_MS", 10)
         monkeypatch.setattr(um, "_LAUNCH_POLL_INTERVAL_S", 0.001)
         monkeypatch.setattr(um, "_popen", self._popen)
+        monkeypatch.setattr(um, "_log_path", lambda: self.tmp / "updater.log")
+        monkeypatch.setattr(pc, "shared_temp_dir", lambda: self.tmp)
         self._proc = FakeProc(rc=None)
         self._popen_error = None
         self._rename_calls = None
@@ -166,6 +192,9 @@ class Harness:
         self.launches.append((argv, kwargs))
         if self._popen_error is not None:
             raise self._popen_error
+        token = (kwargs.get("env") or {}).get(pc.UPDATE_READY_TOKEN_ENV)
+        if token and self._proc.signals_ready:
+            pc.signal_update_ready(token)
         return self._proc
 
     def patch_rename_to_fail_on(self, failing_calls, error=None):
@@ -215,6 +244,7 @@ def test_update_swaps_verifies_and_relaunches(staged):
     assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == NEW_EXE
     assert (staged.app_dir / "PySide6" / "QtCore.pyd").read_bytes() == b"qt-new"
     assert (staged.app_dir / pc.PORTABLE_MARKER_FILE).is_file()
+    assert (staged.backup_path() / pc.PORTABLE_MARKER_FILE).is_file()
     # The user's store rode through untouched.
     assert (staged.app_dir / "Data" / "settings.json").read_text() == \
         '{"theme": "dark"}'
@@ -223,6 +253,10 @@ def test_update_swaps_verifies_and_relaunches(staged):
     backup = staged.backup_path()
     assert (backup / pc.APP_EXE_NAME).read_bytes() == OLD_EXE
     assert not (backup / pc.PORTABLE_DATA_DIR_NAME).exists()
+    retired = json.loads(
+        (backup / pc.RETIRED_BACKUP_MARKER_NAME).read_text(encoding="utf-8"))
+    assert retired == {"protocol": pc.UPDATER_PROTOCOL_VERSION,
+                       "target_version": TARGET}
     assert not staged.stage_path().exists()
     # The new app launched from its own folder.
     (argv, kwargs) = staged.launches[0]
@@ -230,12 +264,92 @@ def test_update_swaps_verifies_and_relaunches(staged):
     assert kwargs["cwd"] == str(staged.app_dir)
 
 
+def test_a_failed_retired_marker_write_still_succeeds_and_keeps_backup(
+        staged, monkeypatch):
+    """The update itself is already proven live; a marker write failure only
+    means the next boot treats the backup as unverified and leaves it in
+    place for the user."""
+    def refuse_marker(backup, target_version):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pc, "write_retired_backup_marker", refuse_marker)
+
+    assert staged.run() == um.UPDATED_EXIT
+    assert not staged.boxes
+    assert staged.backup_path().is_dir()
+    assert not (staged.backup_path()
+                / pc.RETIRED_BACKUP_MARKER_NAME).exists()
+
+
+def test_the_staged_tree_carries_the_marker_before_it_is_published(
+        staged, monkeypatch):
+    """A boot starting the new exe in the rename window must resolve portable:
+    the staged tree already carries the marker when it is lifted into place,
+    and the backup keeps the old tree's copy for rollback."""
+    seen = []
+    real_rename = um._rename
+
+    def watched(src, dst):
+        if Path(src) == staged.stage_path() and Path(dst) == staged.app_dir:
+            seen.append((Path(src) / pc.PORTABLE_MARKER_FILE).is_file())
+        real_rename(src, dst)
+
+    monkeypatch.setattr(um, "_rename", watched)
+    assert staged.run() == um.UPDATED_EXIT
+    assert seen == [True]
+    assert (staged.backup_path() / pc.PORTABLE_MARKER_FILE).is_file()
+
+
 def test_update_clears_leftover_staging_first(staged):
     junk = staged.stage_path()
     junk.mkdir()
+    (junk / pc.STAGING_MARKER_NAME).write_text("owned\n", encoding="utf-8")
     (junk / "stale.dll").write_bytes(b"x")
     assert staged.run() == um.UPDATED_EXIT
     assert not staged.stage_path().exists()
+    assert not (staged.app_dir / pc.STAGING_MARKER_NAME).exists()
+
+
+def test_unowned_staging_leftover_is_refused_and_left_untouched(staged):
+    junk = staged.stage_path()
+    junk.mkdir()
+    (junk / "someone-elses.txt").write_text("keep", encoding="utf-8")
+    before = staged.snapshot()
+
+    rc = staged.run()
+
+    assert rc == um.REFUSED_EXIT
+    assert "staging" in staged.box_text().lower()
+    assert staged.snapshot() == before
+    assert (junk / "someone-elses.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_failed_ownership_probe_leaves_an_unowned_staging_folder_untouched(
+        staged, monkeypatch):
+    """A probe error while an unrelated .new folder occupies the staging path
+    must not clean up a folder this attempt did not create."""
+    staging = staged.stage_path()
+    real_verify_space = um._verify_space
+
+    def verify_space_then_place_foreign_folder(app_dir, zf):
+        real_verify_space(app_dir, zf)
+        # Appeared after preflight, so the staging step sees it first.
+        staging.mkdir()
+        (staging / "someone-elses.txt").write_text("keep", encoding="utf-8")
+
+    monkeypatch.setattr(um, "_verify_space",
+                        verify_space_then_place_foreign_folder)
+
+    def probe_permission_error(path):
+        raise PermissionError("injected ownership probe failure")
+
+    monkeypatch.setattr(pc, "staging_dir_is_owned", probe_permission_error)
+
+    rc = staged.run()
+
+    assert rc == um.REFUSED_EXIT
+    assert "staging the update failed" in staged.box_text().lower()
+    assert (staging / "someone-elses.txt").read_text(encoding="utf-8") == "keep"
 
 
 def test_update_continues_an_applying_record(staged):
@@ -252,21 +366,22 @@ def test_update_consumes_the_own_temp_copy(staged):
     assert not copy.exists()
 
 
-def test_a_successful_swap_removes_the_payload_it_applied(staged, monkeypatch):
-    """The payload's only consumer is the apply, so a completed swap deletes
-    it - its temp-dir home is the app's own choice, not the user's folders."""
+def test_a_successful_swap_keeps_the_shared_payload(staged, monkeypatch):
+    """The release zip is shared by copies under the temp dir; one updater
+    finishing must not remove another copy's still-needed payload."""
     monkeypatch.setattr(pc.tempfile, "gettempdir", lambda: str(staged.tmp))
+    payload = staged.zip_path.read_bytes()
     assert staged.run() == um.UPDATED_EXIT
-    assert not staged.zip_path.exists()
+    assert staged.zip_path.read_bytes() == payload
 
 
 def test_a_payload_outside_the_temp_dir_is_left_alone(staged, monkeypatch):
-    """A download that predates the temp-dir rule sits in the user's own
-    folders, and a record naming one must never be an arbitrary delete."""
+    """No cleanup path ever unlinks a record's zip_path: the payload stays
+    wherever the record named it, inside or outside the temp dir."""
     monkeypatch.setattr(pc.tempfile, "gettempdir",
                         lambda: str(staged.tmp / "elsewhere"))
     assert staged.run() == um.UPDATED_EXIT
-    assert staged.zip_path.exists()
+    assert staged.zip_path.is_file()
 
 
 def test_failure_outcome_writes_the_record_failed(staged):
@@ -282,19 +397,21 @@ def test_launch_environment_is_sanitized(staged, monkeypatch):
     monkeypatch.setenv("_PYI_ARCHIVE_FILE", "stale")
     monkeypatch.setenv("_MEIPASS2", "legacy")
     monkeypatch.setenv("PATH", "kept")
+    monkeypatch.setenv(pc.UPDATE_READY_TOKEN_ENV, "stale-token")
     assert staged.run() == um.UPDATED_EXIT
     (_argv, kwargs) = staged.launches[0]
     env = kwargs["env"]
     assert not [key for key in env if key.startswith(("_PYI_", "_MEI"))]
     assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
     assert env["PATH"] == "kept"
+    token = env[pc.UPDATE_READY_TOKEN_ENV]
+    assert token != "stale-token"
+    assert pc.valid_update_token(token) == token
 
 
-def test_the_run_is_logged(staged, monkeypatch):
-    log_name = f"shamsitray-updater-test-{os.getpid()}.log"
-    monkeypatch.setattr(um, "_UPDATER_LOG_NAME", log_name)
+def test_the_run_is_logged(staged):
     assert staged.run() == um.UPDATED_EXIT
-    text = (Path(tempfile.gettempdir()) / log_name).read_text(encoding="utf-8")
+    text = (staged.tmp / "updater.log").read_text(encoding="utf-8")
     assert "update run:" in text
     assert "outcome: updated" in text
 
@@ -326,13 +443,19 @@ def _refusal_cases(staged):
                      staged.write_record()),
             "sha256"),
         "zip_missing": (lambda: staged.zip_path.unlink(), "zip is missing"),
+        "temp_copy_outside_tempdir": (
+            lambda: (staged.record.__setitem__(
+                "updater_temp_path", str(Path(sys.executable).resolve())),
+                staged.write_record()),
+            "temp folder"),
     }
 
 
 @pytest.mark.parametrize("case", [
     "marker_missing", "no_record", "old_leftover",
     "protocol_mismatch", "failed_state",
-    "bad_target_version", "bad_checksum_field", "zip_missing"])
+    "bad_target_version", "bad_checksum_field", "zip_missing",
+    "temp_copy_outside_tempdir"])
 def test_preflight_refusals_name_the_reason_in_the_notice(staged, case):
     mutator, token = _refusal_cases(staged)[case]
     mutator()
@@ -420,6 +543,23 @@ def test_parent_wait_deadline_resets_the_record_and_refuses(staged):
     staged._monkey.setattr(um, "_wait_pid_exit", wedged)
     assert_refused(staged, "did not exit", before)
     assert staged.read_back_record()["state"] == "staged"
+    # This attempt's extracted staging tree does not survive the abort.
+    assert not staged.stage_path().exists()
+
+
+def test_a_failed_first_rename_removes_the_staging_tree(staged):
+    """A failure before the staged tree moved into place leaves it beside the
+    app folder; the abort must clean up its own .new tree (never the live
+    tree) so a retry does not trip the free-space check."""
+    before = staged.snapshot()
+    staged.patch_rename_to_fail_on({1})
+
+    rc = staged.run()
+
+    assert rc == um.FAILED_RESTORED_EXIT
+    assert staged.snapshot() == before
+    assert not staged.stage_path().exists()
+    assert not staged.backup_path().exists()
 
 
 # --- swap failures: every forward step reverses --------------------------------
@@ -532,6 +672,134 @@ def test_rollback_failure_names_the_manual_recovery(staged):
     assert staged.backup_path().exists()
 
 
+def test_rollback_keeps_both_trees_when_data_cannot_be_evacuated(staged):
+    """A reverse move of Data failing must stop the rollback before it deletes
+    the live tree or restores the backup: the store is still inside the new
+    tree, so both trees stay and the notice says where the store remains."""
+    staged._popen_error = OSError("no process could be created")
+    # Calls 1-3 are the forward walk (app->old, new->app, Data->app); call 4
+    # is the rollback's Data move back under the backup.
+    staged.patch_rename_to_fail_on({4})
+
+    rc = staged.run()
+
+    assert rc == um.FAILED_UNRESTORED_EXIT
+    text = staged.box_text()
+    assert "still inside" in text
+    assert str(staged.backup_path()) in text
+    assert str(staged.app_dir / pc.PORTABLE_DATA_DIR_NAME) in text
+    # Neither tree was deleted; the store stays in the live folder.
+    assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == NEW_EXE
+    assert (staged.app_dir / pc.PORTABLE_DATA_DIR_NAME / "settings.json").read_text(
+        encoding="utf-8") == '{"theme": "dark"}'
+    assert (staged.backup_path() / pc.APP_EXE_NAME).read_bytes() == OLD_EXE
+    assert staged.read_back_record()["state"] == "failed"
+
+
+def test_rollback_evacuates_data_a_racing_boot_restored_into_the_live_tree(
+        staged, monkeypatch):
+    """The forward Data rename's source can vanish because a racing boot
+    restored the store into the live tree mid-swap, leaving moved_data
+    false while the only store sits in the tree rollback would delete.
+    Rollback notices the live Data and moves it back under the backup
+    before removing the new tree, so the update rolls back intact."""
+    real = os.rename
+    calls = []
+
+    def racing_boot(src, dst):
+        calls.append((Path(src), Path(dst)))
+        if len(calls) == 3:
+            # The boot's restore moved Data from the backup into the live
+            # tree first; the updater's own rename then has no source.
+            real(staged.backup_path() / pc.PORTABLE_DATA_DIR_NAME,
+                 staged.app_dir / pc.PORTABLE_DATA_DIR_NAME)
+            raise OSError("source vanished")
+        real(src, dst)
+
+    monkeypatch.setattr(um, "_rename", racing_boot)
+    rc = staged.run()
+
+    assert rc == um.FAILED_RESTORED_EXIT
+    assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == OLD_EXE
+    assert (staged.app_dir / pc.PORTABLE_DATA_DIR_NAME / "settings.json").read_text(
+        encoding="utf-8") == '{"theme": "dark"}'
+    assert not staged.backup_path().exists()
+    assert not staged.stage_path().exists()
+    assert staged.read_back_record()["state"] == "failed"
+
+
+def test_rollback_keeps_both_trees_when_racing_boot_data_cannot_be_evacuated(
+        staged, monkeypatch):
+    """When moving the racing boot's live Data back under the backup also
+    fails, rollback must not delete the live tree: both trees stay, the
+    store remains in the live folder, and the notice names the manual move."""
+    real = os.rename
+    calls = []
+
+    def racing_boot(src, dst):
+        calls.append((Path(src), Path(dst)))
+        if len(calls) == 3:
+            real(staged.backup_path() / pc.PORTABLE_DATA_DIR_NAME,
+                 staged.app_dir / pc.PORTABLE_DATA_DIR_NAME)
+            raise OSError("source vanished")
+        if len(calls) == 4:
+            raise OSError("reverse move refused")
+        real(src, dst)
+
+    monkeypatch.setattr(um, "_rename", racing_boot)
+    rc = staged.run()
+
+    assert rc == um.FAILED_UNRESTORED_EXIT
+    text = staged.box_text()
+    assert "manual recovery" in text
+    assert str(staged.backup_path()) in text
+    assert str(staged.app_dir / pc.PORTABLE_DATA_DIR_NAME) in text
+    assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == NEW_EXE
+    assert (staged.app_dir / pc.PORTABLE_DATA_DIR_NAME / "settings.json").read_text(
+        encoding="utf-8") == '{"theme": "dark"}'
+    assert (staged.backup_path() / pc.APP_EXE_NAME).read_bytes() == OLD_EXE
+    assert not staged.stage_path().exists()
+
+
+def test_stale_backup_after_a_completed_update_only_asks_to_move_it(staged):
+    """A completed update leaves .old as the manual rollback copy while the
+    live tree owns the store: the refusal must not tell the user to restore
+    that backup over live Data."""
+    backup = staged.backup_path()
+    backup.mkdir()
+    (backup / pc.APP_EXE_NAME).write_bytes(OLD_EXE)
+
+    rc = staged.run()
+
+    assert rc == um.REFUSED_EXIT
+    text = staged.box_text()
+    assert "move it out of the way" in text.lower()
+    assert "restore the previous version" not in text.lower()
+    assert (staged.app_dir / pc.PORTABLE_DATA_DIR_NAME / "settings.json").exists()
+
+
+def test_stale_backup_with_an_interrupted_layout_names_the_restore(staged):
+    """When the backup still holds Data and the live tree has none, the
+    previous run was interrupted mid-swap: the refusal names the restore."""
+    backup = staged.backup_path()
+    (backup / pc.PORTABLE_DATA_DIR_NAME).mkdir(parents=True)
+    (backup / pc.PORTABLE_DATA_DIR_NAME / "settings.json").write_text(
+        '{"k":1}', encoding="utf-8")
+    (staged.app_dir / pc.PORTABLE_DATA_DIR_NAME / "settings.json").unlink()
+    shutil.rmtree(staged.app_dir / pc.PORTABLE_DATA_DIR_NAME)
+
+    rc = staged.run()
+
+    assert rc == um.REFUSED_EXIT
+    text = staged.box_text()
+    lower = text.lower()
+    assert "restore the previous version" in lower
+    assert str(backup).lower() in lower
+    assert "without deleting it" in lower
+    assert str(staged.app_dir / pc.PORTABLE_DATA_DIR_NAME).lower() not in lower
+    assert "from the set-aside folder" not in lower
+
+
 def test_postcondition_failure_swaps_back(staged):
     """The live tree must prove its version AFTER the swap; a mismatch rolls
     the whole walk back before anything is launched."""
@@ -564,16 +832,133 @@ def test_an_instant_boot_exit_is_a_failed_enablement(staged):
         assert staged.read_back_record()["state"] == "failed"
 
 
-def test_the_contention_exit_is_a_live_update_not_a_rollback(staged):
-    """The one sanctioned instant exit inside the confirm window: the freshly
-    launched copy reporting pc.ALREADY_RUNNING_EXIT means another instance
-    already runs the updated tree - no rollback, the new tree stays, the
-    record is consumed, nothing is boxed."""
-    staged._proc = FakeProc(rc=pc.ALREADY_RUNNING_EXIT)
-    assert staged.run() == um.UPDATED_EXIT
-    assert staged.boxes == []
+def test_contention_exit_is_refused_and_left_applied_without_rollback(staged):
+    """The contention exit is not startup readiness: the child never ran
+    its checks because another instance holds the lock. The updater leaves
+    the applied tree, marks the record dead so no boot waits on it, reports
+    the refusal, and never rolls back under a live instance."""
+    staged._proc = FakeProc(rc=pc.ALREADY_RUNNING_EXIT, signals_ready=False)
+
+    rc = staged.run()
+
+    assert rc == um.REFUSED_EXIT
+    assert staged.boxes
+    text = staged.box_text().lower()
+    assert "another shamsitray instance" in text
+    assert "left applied" in text
+    assert staged._proc.terminated is False
     assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == NEW_EXE
-    assert not staged.record_path.exists()
+    assert (staged.backup_path() / pc.APP_EXE_NAME).read_bytes() == OLD_EXE
+    assert staged.read_back_record()["state"] == "failed"
+
+
+def test_a_surviving_boot_that_never_confirms_readiness_rolls_back(staged):
+    """The readiness file is the boot signal: a process that stays alive
+    without writing it is stuck in or before startup, so the swap rolls
+    back and the launched boot is terminated instead of committing."""
+    staged._proc = FakeProc(rc=None, signals_ready=False)
+    before = staged.snapshot()
+
+    rc = staged.run()
+
+    assert rc == um.FAILED_RESTORED_EXIT
+    assert staged._proc.terminated is True
+    assert staged._proc.killed is False
+    assert staged.snapshot() == before
+    assert staged.read_back_record()["state"] == "failed"
+    assert "did not confirm" in staged.box_text()
+    assert "0 seconds" not in staged.box_text()
+
+
+def test_an_unconfirmed_termination_leaves_the_applied_tree(staged):
+    """A surviving boot that never confirms readiness is terminated; when
+    the child's exit cannot be confirmed, the updater refuses and leaves
+    the applied tree alone so no rollback moves Data under a possibly-live
+    process."""
+    staged._proc = StuckProc(rc=None, signals_ready=False)
+
+    rc = staged.run()
+
+    assert rc == um.REFUSED_EXIT
+    assert staged._proc.terminated is True
+    assert staged._proc.killed is True
+    assert (staged.app_dir / pc.APP_EXE_NAME).read_bytes() == NEW_EXE
+    assert (staged.backup_path() / pc.APP_EXE_NAME).read_bytes() == OLD_EXE
+    assert (staged.app_dir / pc.PORTABLE_DATA_DIR_NAME
+            / "settings.json").is_file()
+    assert staged.read_back_record()["state"] == "failed"
+    text = staged.box_text().lower()
+    assert "left applied" in text
+    assert "could not be confirmed exited" in text
+
+
+def test_the_ownership_marker_is_visible_during_apply_and_removed_after(
+        staged, monkeypatch):
+    owner = pc.update_owner_path(staged.app_dir)
+    seen = []
+    real_apply = um._apply_update
+
+    def watched(app_dir, *args):
+        seen.append(owner.is_file())
+        return real_apply(app_dir, *args)
+
+    monkeypatch.setattr(um, "_apply_update", watched)
+    assert staged.run() == um.UPDATED_EXIT
+    assert seen == [True]
+    assert not owner.exists()
+
+
+def test_update_holds_the_serialization_lock_before_the_owner_marker(staged):
+    """Runs on one app folder serialize before any marker write and through
+    the marker's removal in finally."""
+    events = []
+
+    class RecordingLock:
+        def __enter__(self):
+            events.append("lock-enter")
+
+        def __exit__(self, *exc):
+            events.append("lock-exit")
+
+    real_write = pc.write_update_owner
+
+    def recording_write(*args, **kwargs):
+        events.append("marker")
+        return real_write(*args, **kwargs)
+
+    staged._monkey.setattr(pc, "updater_run_lock",
+                           lambda app_dir: RecordingLock())
+    staged._monkey.setattr(pc, "write_update_owner", recording_write)
+
+    assert staged.run() == um.UPDATED_EXIT
+    assert events[0] == "lock-enter"
+    assert events[1] == "marker"
+    assert events[-1] == "lock-exit"
+
+
+def test_a_busy_updater_run_is_refused_before_touching_the_tree(
+        staged, monkeypatch):
+    class BusyLock:
+        def __enter__(self):
+            raise pc.UpdaterBusyError("another update is already running")
+
+        def __exit__(self, *exc):
+            pass
+
+    monkeypatch.setattr(pc, "updater_run_lock",
+                        lambda app_dir: BusyLock())
+    before = staged.snapshot()
+    assert_refused(staged, "another update", before)
+
+
+def test_an_unwritable_ownership_marker_refuses_before_any_work(
+        staged, monkeypatch):
+    def fail(app_dir, updater_temp_path, target_version):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pc, "write_update_owner", fail)
+    before = staged.snapshot()
+    assert_refused(staged, "nothing was changed", before)
 
 
 # --- process entry ----------------------------------------------------------------

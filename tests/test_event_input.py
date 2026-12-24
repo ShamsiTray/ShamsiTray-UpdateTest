@@ -623,6 +623,25 @@ def test_the_summary_pill_reads_the_reminder_and_opens_the_sub_page(qtbot):
     assert editor._reminder_stack.currentWidget() is editor._reminder_home_page
 
 
+def test_unticking_on_the_sub_page_lands_on_the_home_page(qtbot):
+    """A loaded reminder cleared while the sub-page is open must not leave
+    the hidden page current: the stack returns home with the home buttons
+    and the pill down."""
+    editor = _make_editor(qtbot)
+    future = jdatetime.date.today() + jdatetime.timedelta(days=3)
+    editor.set_data("متن", RECURRENCE_NONE, False,
+                    reminder={"days_before": 2, "time": "09:00"}, anchor=future)
+    editor.show()
+    QApplication.processEvents()
+    qtbot.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
+    assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+    editor.reminder_checkbox.setChecked(False)
+    assert editor._reminder_stack.currentWidget() is editor._reminder_home_page
+    assert editor._reminder_pill.isHidden()
+    assert editor.save_button.text() == "ذخیره"
+    assert editor.cancel_button.text() == "لغو"
+
+
 def test_both_stack_pages_carry_the_summary(qtbot):
     """The compact pages are one refresh apart from never: the pill opens
     the sub-page and its own summary line reads the same verdict."""
@@ -757,6 +776,42 @@ def test_the_sub_page_commit_verdict_is_the_pickers_own(qtbot):
     QTest.keyClicks(editor.time_field._hour_cell, "11")
     assert editor.time_field.time() == "11:30"
     assert editor.save_button.isEnabled()
+
+
+def test_discarding_the_reminder_page_restores_a_torn_clock_raw(qtbot):
+    """The page's entry snapshot keeps raw clock cells, so «بازگشت» puts a
+    torn draft back torn instead of skipping the clock restore, and the
+    page close's focus-out heal cannot normalize the restored cells."""
+    editor = _make_editor(qtbot)
+    anchor = jdatetime.date.today() + jdatetime.timedelta(days=10)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=anchor,
+                    reminder={"days_before": 2, "time": "10:30"})
+    editor.show()
+    editor.activateWindow()
+    QApplication.processEvents()
+    field = editor.time_field
+    field._hour_cell.clear()
+    assert field.time() is None
+    editor._open_reminder_page()
+    field.set_time("11:45")
+    editor._discard_reminder_page()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_home_page
+    assert field._hour_cell.text() == ""
+    assert field._minute_cell.text() == "۳۰"
+    assert field.time() is None
+    assert editor.reminder() is None
+
+    # Esc while the torn cell holds focus: closing the page moves focus off
+    # the cell, and the restored raw cells must survive that focus-out heal.
+    editor._open_reminder_page()
+    field._hour_cell.setFocus()
+    QApplication.processEvents()
+    QTest.keyClick(field._hour_cell, Qt.Key.Key_Escape)
+    QApplication.processEvents()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_home_page
+    assert field._hour_cell.text() == ""
+    assert field._minute_cell.text() == "۳۰"
+    assert field.time() is None
 
 
 def test_the_sub_page_discard_via_cancel_button_restores(qtbot):
@@ -1501,6 +1556,50 @@ def test_enter_on_the_reminder_page_confirms_it(qtbot):
     assert editor.reminder()["days_before"] == 7
 
 
+def test_return_on_the_focused_back_button_discards_the_page(qtbot):
+    """Return on the focused «بازگشت» runs that button's own click, so it
+    discards the page's picks instead of reaching the editor's confirm."""
+    editor = _compact_editor_with_reminder(qtbot)  # «همان روز»
+    QTest.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    week = editor.lead_picker._chips[7]
+    QTest.mouseClick(week, Qt.MouseButton.LeftButton,
+                     pos=week.rect().center())
+    QApplication.processEvents()
+    assert editor.lead_picker.value() == 7
+    cancel = editor.cancel_button
+    assert cancel.text() == "بازگشت"
+    cancel.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is cancel
+    QTest.keyClick(cancel, Qt.Key.Key_Return)
+    QApplication.processEvents()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_home_page
+    assert editor.reminder()["days_before"] == 0
+    assert editor.lead_picker.value() == 0
+
+
+def test_held_return_on_a_lead_chip_never_confirms_the_page(qtbot):
+    """A held Return on a chip activates it once: the repeat is consumed by
+    the button, not passed to the editor as «تأیید»."""
+    editor = _compact_editor_with_reminder(qtbot)  # «همان روز»
+    QTest.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    chip = editor.lead_picker._chips[1]  # «۱ روز»
+    chip.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    QTest.keyClick(chip, Qt.Key.Key_Return)
+    QApplication.processEvents()
+    assert chip.isChecked()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+    repeated = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return,
+                         Qt.KeyboardModifier.NoModifier, "", True, 1)
+    QApplication.sendEvent(chip, repeated)
+    QApplication.processEvents()
+    assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
+    assert editor.lead_picker.value() == 1
+
+
 def test_enter_on_a_lead_chip_picks_it_instead_of_confirming(qtbot):
     """The chip under the keyboard answers Enter itself: a button's one
     expected key must never fall through to the page's «تأیید»."""
@@ -1516,8 +1615,63 @@ def test_enter_on_a_lead_chip_picks_it_instead_of_confirming(qtbot):
     assert editor._reminder_stack.currentWidget() is editor._reminder_scroll
 
 
+def test_arrow_focus_on_a_lead_chip_keeps_the_group_policies(qtbot):
+    """Qt's native focus-in rewrites an exclusive group's focus policies; the
+    arrow walk must leave the selected chip the row's Tab stop and restore
+    the selection-derived policies after the move."""
+    editor = _compact_editor_with_reminder(qtbot)  # «همان روز»
+    QTest.mouseClick(editor._reminder_pill, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    picker = editor.lead_picker
+    selected, other = picker._chips[0], picker._chips[1]
+    selected.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    QTest.keyClick(selected, Qt.Key.Key_Left)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is other
+    assert selected.isChecked() and not other.isChecked()
+    assert selected.focusPolicy() == Qt.FocusPolicy.StrongFocus
+    assert other.focusPolicy() == Qt.FocusPolicy.ClickFocus
+    assert picker._custom_chip.focusPolicy() == Qt.FocusPolicy.ClickFocus
+    # Tab leaves the row at the clock and Shift+Tab comes back to the checked
+    # chip, not to the arrow-focused unchecked one.
+    QTest.keyClick(other, Qt.Key.Key_Tab)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is editor.time_field._hour_cell
+    QTest.keyClick(QApplication.focusWidget(), Qt.Key.Key_Backtab)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is selected
+
+
+def test_inline_lead_chip_arrow_focus_keeps_the_tab_stop(qtbot):
+    """The wide editor's chips stay Tab-only: an arrow onto an unchecked chip
+    must not turn it into the row's Tab stop or strip the checked chip."""
+    editor = EventInputWidget(reminder_single_line=True)
+    qtbot.addWidget(editor)
+    editor.show()
+    QApplication.processEvents()
+    anchor = jdatetime.date.today() + jdatetime.timedelta(days=20)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=anchor,
+                    reminder={"days_before": 0, "time": "10:30"})
+    editor.date_row.set_date(anchor)
+    QApplication.processEvents()
+    picker = editor.lead_picker
+    selected, other = picker._chips[0], picker._chips[1]
+    selected.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    QTest.keyClick(selected, Qt.Key.Key_Left)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is other
+    assert selected.focusPolicy() == Qt.FocusPolicy.TabFocus
+    assert other.focusPolicy() == Qt.FocusPolicy.NoFocus
+    assert picker._custom_chip.focusPolicy() == Qt.FocusPolicy.NoFocus
+    QTest.keyClick(other, Qt.Key.Key_Right)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is selected
+
+
 def test_arrow_focus_lights_the_reminder_gate_ring(qtbot):
-    """A arrow move onto the gate lights the ring it paints for itself.
+    """An arrow move onto the gate lights the ring it paints for itself.
 
     The gate is an ordinary captioned box now: one outline over the glyph and
     the caption, drawn by the widget, so the arrow walk and Tab light the same
@@ -2278,6 +2432,46 @@ def test_the_keyboard_holds_a_step_button_with_space(qtbot):
     QTest.keyRelease(picker._plus_button, Qt.Key.Key_Space)
     assert not picker._hold_timer.isActive()
     assert picker.value() == 3
+
+
+def test_a_hold_ends_when_its_button_leaves_focus_or_hides(qtbot):
+    """A hold whose release will never arrive (focus moved away, or the
+    picker hidden mid-hold) stops the ramp instead of repeating forever."""
+    picker = LeadChipPicker()
+    qtbot.addWidget(picker)
+    picker.show()
+    QApplication.processEvents()
+    picker.set_value(2)
+    picker._custom_chip.click()
+    button = picker._plus_button
+    button.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    QTest.mousePress(button, Qt.MouseButton.LeftButton)
+    assert picker.value() == 3
+    assert button.isDown()
+    assert picker._hold_timer.isActive()
+
+    picker._value_edit.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    assert not button.isDown()
+    assert not picker._hold_timer.isActive()
+    assert picker.value() == 3
+    QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
+
+    button.setFocus(Qt.FocusReason.TabFocusReason)
+    QApplication.processEvents()
+    QTest.mousePress(button, Qt.MouseButton.LeftButton)
+    assert picker.value() == 4
+    assert button.isDown()
+    assert picker._hold_timer.isActive()
+    picker.hide()
+    QApplication.processEvents()
+    assert not button.isDown()
+    assert not picker._hold_timer.isActive()
+    assert picker.value() == 4
+    picker.show()
+    QApplication.processEvents()
+    QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
 
 
 def test_the_hold_ramp_accelerates_and_holds_the_last_interval(qtbot):
@@ -3798,6 +3992,93 @@ def test_a_torn_reminder_blocks_the_save_in_the_wide_editor(qtbot):
                          {"days_before": 0, "time": "10:00"})]
 
 
+def test_the_time_field_round_trips_a_torn_clock_raw(qtbot):
+    """The draft snapshot keeps a half-typed clock torn (raw cell texts and
+    the restore seed), instead of collapsing it through time()'s None."""
+    field = TimeField()
+    qtbot.addWidget(field)
+    field.set_time("14:30")
+    field._hour_cell.clear()
+    raw = field.raw_cells()
+    assert raw == ("", "۳۰", "14:30")
+    assert field.time() is None
+
+    field.set_time("09:00")
+    assert field.time() == "09:00"
+    field.restore_raw_cells(raw)
+    assert field._hour_cell.text() == ""
+    assert field._minute_cell.text() == "۳۰"
+    assert field.time() is None
+    assert field._last_valid == "14:30"
+
+
+def test_restoring_raw_cells_ignores_junk_and_normalizes_the_seed(qtbot):
+    field = TimeField()
+    qtbot.addWidget(field)
+    field.set_time("11:15")
+    before = field.raw_cells()
+    field.restore_raw_cells("junk")
+    field.restore_raw_cells(("12", "34"))
+    field.restore_raw_cells((1, "34", "11:15"))
+    field.restore_raw_cells(("", "", None))
+    assert field.raw_cells() == before
+    field.restore_raw_cells(("", "", "فقط"))
+    assert field.raw_cells()[2] == "09:00"
+    field.restore_raw_cells(("", "", "۲۵:۰۰"))
+    assert field.raw_cells()[2] == "09:00"
+    field.restore_raw_cells(("", "", "07:05"))
+    assert field.raw_cells()[2] == "07:05"
+
+
+def test_the_draft_keeps_a_torn_clock_torn(qtbot):
+    """The calendar's draft snapshot/restore keeps the half-typed cells as
+    typed (and the seed they would restore from), not the stored clock."""
+    editor = _make_editor(qtbot)
+    anchor = jdatetime.date.today() + jdatetime.timedelta(days=10)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=anchor,
+                    reminder={"days_before": 2, "time": "10:30"})
+    editor.reminder_checkbox.setChecked(True)
+    field = editor.time_field
+    field._hour_cell.selectAll()
+    QTest.keyClicks(field._hour_cell, "1")
+    state = editor.editor_state()
+    assert state["reminder"] is None
+    assert state["reminder_ticked"] is True
+    assert state["clock_cells"] == ("۱", "۳۰", "10:30")
+
+    restored = _make_editor(qtbot)
+    restored.set_data("متن", RECURRENCE_NONE, False, anchor=anchor,
+                      reminder={"days_before": 0, "time": "08:00"})
+    restored.show()
+    restored.apply_editor_state(state)
+    QApplication.processEvents()
+    assert restored.reminder_checkbox.isChecked()
+    assert restored.time_field._hour_cell.text() == "۱"
+    assert restored.time_field._minute_cell.text() == "۳۰"
+    assert restored.reminder() is None
+    assert restored.lead_picker.value() == 2
+
+
+def test_a_draft_without_raw_clock_clears_the_clock_on_restore(qtbot):
+    editor = _make_editor(qtbot)
+    anchor = jdatetime.date.today() + jdatetime.timedelta(days=10)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=anchor,
+                    reminder={"days_before": 1, "time": "09:00"})
+    editor.reminder_checkbox.setChecked(True)
+    editor.time_field._hour_cell.clear()
+    state = editor.editor_state()
+    assert state["reminder"] is None and state["reminder_ticked"] is True
+    state.pop("clock_cells")
+    fresh = _make_editor(qtbot)
+    fresh.set_data("متن", RECURRENCE_NONE, False, anchor=anchor,
+                   reminder={"days_before": 0, "time": "08:00"})
+    fresh.apply_editor_state(state)
+    assert fresh.reminder_checkbox.isChecked()
+    assert fresh.time_field._hour_cell.text() == ""
+    assert fresh.time_field._minute_cell.text() == ""
+    assert fresh.reminder() is None
+
+
 # --- the live hint (the «یادآوری» summary line) ---------------------------------------
 
 
@@ -4587,6 +4868,47 @@ def test_moving_the_date_forward_re_enables_the_checkbox(qtbot):
     editor.set_date_selector_visible(True, jdatetime.date.today() + jdatetime.timedelta(days=10))
     assert editor.reminder_checkbox.isEnabled()
     assert editor.reminder_hint_label.isHidden()
+
+
+def test_a_visible_date_selector_installs_before_the_reminder_loads(qtbot):
+    """The manager's editor keeps its date row visible: reloading it with a
+    live date must move the row before the reminder gate and baseline read
+    it, or the stale previous day gates the incoming reminder off."""
+    editor = _make_editor(qtbot)
+    today = jdatetime.date.today()
+    past = today - jdatetime.timedelta(days=5)
+    live = today + jdatetime.timedelta(days=10)
+    editor.set_date_selector_visible(True, past)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=past)
+    assert not editor.reminder_checkbox.isEnabled()
+
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=live,
+                    reminder={"days_before": 0, "time": "10:30"})
+    assert editor.event_date() == live
+    assert editor.reminder_checkbox.isEnabled()
+    assert editor.reminder_checkbox.isChecked()
+    assert editor.reminder() == {"days_before": 0, "time": "10:30"}
+
+
+def test_installing_the_visible_date_precedes_the_recurrence_gate(qtbot):
+    """The date row is installed before the recurrence combo write too: a
+    mode change fires currentIndexChanged -> _on_recurrence_changed, whose
+    hint refresh runs the past-date gate. Against the stale previous date a
+    one-time incoming event would gate the reminder off and snapshot it
+    unchecked, then restore that snapshot after the new live date lands."""
+    editor = _make_editor(qtbot)
+    today = jdatetime.date.today()
+    past = today - jdatetime.timedelta(days=5)
+    live = today + jdatetime.timedelta(days=10)
+    editor.set_date_selector_visible(True, past)
+    editor.set_data("رویداد ماهانه", RECURRENCE_MONTHLY, False, anchor=past)
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=live,
+                    reminder={"days_before": 0, "time": "10:30"})
+    assert editor.event_date() == live
+    assert editor.reminder_checkbox.isChecked()
+    assert editor.reminder() == {"days_before": 0, "time": "10:30"}
+    assert editor._reminder_baseline is not None
+    assert editor._reminder_baseline[2] == {"days_before": 0, "time": "10:30"}
 
 
 def test_a_recurrence_flip_un_deads_a_past_one_time(qtbot):
@@ -5548,7 +5870,7 @@ def test_the_gate_is_a_captioned_box_whose_caption_is_its_own(qtbot):
     assert gate_edge - label_edge == 3
 
 
-def test_the_gate_caption_toggles_the_box_in_one_press(qtbot):
+def test_the_gate_caption_toggles_the_box_in_one_press(qtbot, monkeypatch):
     """A press on «یادآوری» is a press on the box, so the card moves with it.
 
     The old gate's caption was the row's own label with a press handler wired
@@ -5558,11 +5880,13 @@ def test_the_gate_caption_toggles_the_box_in_one_press(qtbot):
     The caption is the widget's own caption now, so both halves land in the
     same frame: one shape emission, while the button is still held. A gate
     that cannot act (a one-time event behind today) answers nothing."""
+    today = jdatetime.date(1404, 7, 18)
+    _freeze_editor_clock(
+        monkeypatch, datetime.datetime(2025, 10, 10, 10, 0), today=today)
     editor = EventInputWidget(reminder_single_line=True)
     qtbot.addWidget(editor)
     editor.show()
-    editor.set_data("متن", RECURRENCE_NONE, False,
-                    anchor=jdatetime.date.today())
+    editor.set_data("متن", RECURRENCE_NONE, False, anchor=today)
     QApplication.processEvents()
     box = editor.reminder_checkbox
     assert box.isEnabled() and not box.isChecked()
@@ -5588,7 +5912,7 @@ def test_the_gate_caption_toggles_the_box_in_one_press(qtbot):
 
     # A dead date greys the gate; its caption must not tick it anyway.
     editor.set_data("متن", RECURRENCE_NONE, False,
-                    anchor=jdatetime.date.today() - jdatetime.timedelta(days=3))
+                    anchor=today - jdatetime.timedelta(days=3))
     QApplication.processEvents()
     assert not box.isEnabled()
     QTest.mouseClick(box.text_label, Qt.MouseButton.LeftButton)
@@ -5759,9 +6083,16 @@ def _clock_editors(qtbot):
     compact = _editor_in_host(qtbot, compact_host)
     compact._open_reminder_page()
     QApplication.processEvents()
+    assert compact.time_field._hour_cell.isVisible()
+    assert compact.time_field._minute_cell.isVisible()
     wide_host = QWidget()
     wide = _editor_in_host(qtbot, wide_host, reminder_single_line=True)
+    wide.set_data("", RECURRENCE_NONE, False,
+                  reminder={"days_before": 0, "time": "09:00"})
+    wide.show()
     QApplication.processEvents()
+    assert wide.time_field._hour_cell.isVisible()
+    assert wide.time_field._minute_cell.isVisible()
     return (("compact", compact, compact_host), ("wide", wide, wide_host))
 
 

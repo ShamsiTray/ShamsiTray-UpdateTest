@@ -6,10 +6,11 @@ The ShamsiTrayPortable zip ships a second, Qt-free executable: this module,
 built as updater.exe. It carries no icon and no product name of its own: it
 sits in the user's folder beside the app's exe, and a second product-badged
 exe there read as a second app. Nobody launches this one by hand - the running
-app downloads an update, stages it into Data, copies this exe into %TEMP%,
-writes Data\\pending_update.json and launches the copy while quitting. The
-updater then replaces the app folder on disk and relaunches the new version -
-the running exe cannot replace its own image, but a temp-side helper can.
+app downloads an update, stages it into Data, copies this exe into the
+per-user shared temp folder, writes Data\\pending_update.json and launches the
+copy while quitting. The updater then replaces the app folder on disk and
+relaunches the new version - the running exe cannot replace its own image, but
+a temp-side helper can.
 
 It must never import PySide6, config or themes: portable_common's
 banned-module self-check treats those names in sys.modules as a build
@@ -22,7 +23,8 @@ argv contract
     updater_temp_path, attempts, pid}
 
 Outcome codes (the process exit code, one full log line before any
-MessageBox, the log at %TEMP%\\ShamsiTrayUpdater.log):
+MessageBox; the log location is the one `_log_path()` resolves, inside the
+per-user shared temp folder):
     0  updated            - swap verified, new app relaunched; the record is
                             consumed and {app}.old is left for manual
                             rollback/cleanup (a running exe cannot delete
@@ -40,15 +42,16 @@ staged record, which the next boot's self-heal
 (portable_common.heal_interrupted_update, run by main) repairs or
 consumes.
 """
+import hashlib
 import json
 import os
 import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -88,6 +91,7 @@ _IN_USE_ADVICE = ("Close any window, editor or antivirus scan that is using "
 # in _launch_confirmed.
 LAUNCH_CONFIRM_MS = 2_000
 _LAUNCH_POLL_INTERVAL_S = 0.05
+_TERMINATE_WAIT_S = 2.0
 
 # Test seam: the one Popen the updater makes (relaunching the app).
 _popen = subprocess.Popen
@@ -107,24 +111,40 @@ class Refusal(Exception):
     exactly as the run found it."""
 
 
+class _UnconfirmedContention(Exception):
+    """The launched copy exited on instance-lock contention, so it never ran
+    its startup checks. Another instance holds the lock; startup was not
+    confirmed, so the update is left applied (never rolled back under a boot
+    that may be using the tree) and reported as a refusal."""
+
+
+class _UnconfirmedLaunch(Exception):
+    """The launched copy neither confirmed readiness nor confirmed exit, so
+    the applied tree stays in place instead of rolling back under a boot
+    that may still be using it."""
+
+
 class _SwapState:
     """Which forward-swap steps completed, for the reverse walk."""
 
     def __init__(self):
         self.moved_old = False
         self.moved_new = False
-        self.copied_flag = False
         self.moved_data = False
 
 
 # --- reporting ----------------------------------------------------------------
 
+def _log_path() -> Path:
+    """The one log file this run appends to (tests redirect this seam)."""
+    return pc.shared_temp_dir() / _UPDATER_LOG_NAME
+
+
 def _log(message: str) -> None:
     """Append one timestamped line to the updater log; never fatal."""
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {message}\n"
     try:
-        with open(Path(tempfile.gettempdir()) / _UPDATER_LOG_NAME, "a",
-                  encoding="utf-8") as f:
+        with open(_log_path(), "a", encoding="utf-8") as f:
             f.write(line)
     except OSError:
         pass
@@ -170,22 +190,15 @@ def _paths_for(app_dir: Path) -> Tuple[Path, Path]:
 
 
 def _check_tree(app_dir: Path) -> None:
-    """Stated identity of the folder the run was pointed at."""
-    if not app_dir.is_dir():
-        raise Refusal(f"the app folder was not found: {app_dir}")
-    if not (app_dir / pc.PORTABLE_MARKER_FILE).is_file():
-        raise Refusal(f"{pc.PORTABLE_MARKER_FILE} is missing next to the exe - "
-                      "this copy is not marked as portable, so the update "
-                      "refuses to touch it")
-    if not (app_dir / pc.APP_EXE_NAME).is_file():
-        raise Refusal(f"the app executable ({pc.APP_EXE_NAME}) is missing")
-    _, backup = _paths_for(app_dir)
-    if backup.exists():
-        # A previous run failed harder than it recovered. Deliberate state,
-        # not trash: the old tree is the only complete copy left.
-        raise Refusal(f"a previous update left {backup} beside the app folder - "
-                      "restore it (delete today's leftovers, rename it back "
-                      "to the app folder) before updating")
+    """Stated identity of the folder the run was pointed at.
+
+    The rules and their wording live in portable_common so the app-side
+    stager refuses the same tree (and says the same thing) before it quits.
+    """
+    try:
+        pc.check_update_tree(app_dir)
+    except pc.UpdateTreeError as e:
+        raise Refusal(str(e)) from None
 
 
 def _read_record(app_dir: Path) -> Tuple[dict, Path]:
@@ -236,20 +249,28 @@ def _read_record(app_dir: Path) -> Tuple[dict, Path]:
     temp_path = record.get("updater_temp_path")
     if not isinstance(temp_path, str) or not temp_path.strip():
         raise Refusal("the update record's updater_temp_path is missing")
+    if pc.contained_temp_path(temp_path, app_dir) is None:
+        raise Refusal("the update record's updater_temp_path is not this "
+                      "copy's updater under the machine's temp folder - the "
+                      "record is not trusted to name a copy outside it")
     attempts = record.get("attempts")
     if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
         raise Refusal("the update record's attempts counter is invalid")
     return record, record_path
 
 
-def _sweep_stale_updater_copy(record: dict) -> None:
+def _sweep_stale_updater_copy(record: dict, app_dir: Path) -> None:
     """Best-effort removal of a previous attempt's temp copy, aged >= 1 day.
 
     The record names the copy THIS attempt runs from (the app wrote a fresh
     one just before Popen), so our own image is never the candidate.
     """
     ours = _self_path()
-    candidate = Path(record["updater_temp_path"])
+    candidate = pc._contained_temp_copy(record, app_dir)
+    if candidate is None:
+        # Missing or outside the tempdir: neither ours to sweep nor a path
+        # this process may delete.
+        return
     if ours is not None and os.path.normcase(os.path.realpath(str(candidate))) \
             == os.path.normcase(os.path.realpath(str(ours))):
         return
@@ -261,24 +282,51 @@ def _sweep_stale_updater_copy(record: dict) -> None:
         _unlink_best_effort(candidate)
 
 
-def _verify_zip(record: dict) -> zipfile.ZipFile:
-    """The staged zip exists, verifies against the record's digest, opens."""
+@contextmanager
+def _verify_zip(record: dict):
+    """Open the staged zip once, verify THAT handle's bytes, yield it open.
+
+    Hashing the path and then reopening it would let another writer swap the
+    file between verification and extraction; hashing and extracting the same
+    open handle (kept open across both) closes that window.
+    """
     zip_path: Path = record["zip_path"]
-    if not zip_path.is_file():
-        raise Refusal(f"the staged update zip is missing: {zip_path}")
-    digest = pc.sha256_file(zip_path)
-    if digest is None:
-        raise Refusal("the staged update zip could not be read for its "
-                      "checksum")
-    if digest != record["zip_sha256"]:
-        raise Refusal(f"the staged update zip failed its sha256 verification "
-                      f"(expected {record['zip_sha256'][:12]}..., got "
-                      f"{digest[:12]}...) - the download is corrupt; check "
-                      "for updates again to re-stage")
     try:
-        return zipfile.ZipFile(zip_path)
-    except (zipfile.BadZipFile, OSError) as e:
-        raise Refusal(f"the staged update zip cannot be opened ({e})") from e
+        handle = open(zip_path, "rb")
+    except FileNotFoundError:
+        raise Refusal(f"the staged update zip is missing: {zip_path}") from None
+    except OSError as e:
+        raise Refusal(f"the staged update zip could not be opened for its "
+                      f"checksum ({e})") from e
+    try:
+        digest = hashlib.sha256()
+        try:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        except OSError as e:
+            raise Refusal(f"the staged update zip could not be read for its "
+                          f"checksum ({e})") from e
+        actual = digest.hexdigest()
+        if actual != record["zip_sha256"]:
+            raise Refusal(f"the staged update zip failed its sha256 verification "
+                          f"(expected {record['zip_sha256'][:12]}..., got "
+                          f"{actual[:12]}...) - the download is corrupt; check "
+                          "for updates again to re-stage")
+        try:
+            handle.seek(0)
+            zf = zipfile.ZipFile(handle)
+        except (zipfile.BadZipFile, OSError) as e:
+            raise Refusal(f"the staged update zip cannot be opened ({e})") from e
+        try:
+            yield zf
+        finally:
+            # ZipFile does not close a file object handed to it.
+            try:
+                zf.close()
+            except OSError:
+                pass
+    finally:
+        handle.close()
 
 
 def _tree_size(path: Path) -> int:
@@ -296,10 +344,13 @@ def _disk_free(path: Path) -> int:
     return shutil.disk_usage(path).free
 
 
-def _verify_space(app_dir: Path, record: dict) -> None:
+def _verify_space(app_dir: Path, zf: zipfile.ZipFile) -> None:
     """Free bytes >= zip + the tree twice (staging copy + the swap's backup)."""
-    needed = (Path(record["zip_path"]).stat().st_size
-              + 2 * _tree_size(app_dir))
+    try:
+        zip_size = os.fstat(zf.fp.fileno()).st_size
+    except (AttributeError, OSError, ValueError) as e:
+        raise Refusal(f"the staged update zip could not be measured ({e})") from e
+    needed = zip_size + 2 * _tree_size(app_dir)
     free = _disk_free(app_dir)
     if free < needed:
         raise Refusal(f"not enough free space for the update: {needed:,} B "
@@ -343,17 +394,31 @@ def _stage_new_tree(staging: Path, record: dict, app_dir: Path, zf) -> None:
     """Extract the verified zip into a fresh .new folder, then judge it.
 
     Swap-owned names (the marker, Data/**) never extract - the swap provides
-    both itself from the old tree and the user's live store. Errors clean the
-    staging folder up before refusing.
+    both itself from the old tree and the user's live store. Errors clean up
+    only a staging folder this attempt created, never a pre-existing one.
     """
+    created = False
+
     def refuse(reason: str):
-        _rmtree_best_effort(staging)
+        if created:
+            _rmtree_best_effort(staging)
         raise Refusal(reason)
 
     try:
         if staging.exists():
+            if not pc.staging_dir_is_owned(staging):
+                # Never delete a folder the updater did not create: the
+                # staging name is derived, so an unrelated folder may occupy
+                # it. Refuse without touching anything.
+                raise Refusal(
+                    f"an unrelated folder already occupies the update staging "
+                    f"path {staging} - move it out of the way, then try the "
+                    f"update again")
             _rmtree(staging)
         staging.mkdir(parents=True)
+        created = True
+        (staging / pc.STAGING_MARKER_NAME).write_text(
+            "ShamsiTray update staging\n", encoding="utf-8")
 
         names = [n for n in zf.namelist() if not n.endswith("/")]
         if len(names) > pc.MAX_ZIP_ENTRIES:
@@ -386,8 +451,10 @@ def _stage_new_tree(staging: Path, record: dict, app_dir: Path, zf) -> None:
 
         # The staged tree == the manifest, except the marker: the zip carries
         # it but the swap-owned rule skips extraction; the old tree's copy is
-        # the one the swap certifies.
+        # the one the swap certifies. The staging sentinel is our own and is
+        # not part of the bundle.
         actual = _staged_relative_files(staging) | {pc.nfc_key(pc.PORTABLE_MARKER_FILE)}
+        actual.discard(pc.nfc_key(pc.STAGING_MARKER_NAME))
         required = {pc.nfc_key(entry) for entry in manifest}
         if actual != required:
             refuse("the staged files do not match the bundle manifest")
@@ -400,10 +467,20 @@ def _stage_new_tree(staging: Path, record: dict, app_dir: Path, zf) -> None:
         if not (app_dir / pc.PORTABLE_MARKER_FILE).is_file():
             refuse("the old tree lost its portable marker - nothing to copy "
                    "into the new tree")
+        # The replacement tree must resolve portable the moment it becomes
+        # launchable under the live name. Copying the marker before publish
+        # leaves the old tree's copy in place for rollback - never move it.
+        try:
+            shutil.copyfile(app_dir / pc.PORTABLE_MARKER_FILE,
+                            staging / pc.PORTABLE_MARKER_FILE)
+        except OSError as e:
+            refuse(f"could not put {pc.PORTABLE_MARKER_FILE} into the staged "
+                   f"tree ({e})")
     except Refusal:
         raise
     except (OSError, zipfile.BadZipFile) as e:
-        _rmtree_best_effort(staging)
+        if created:
+            _rmtree_best_effort(staging)
         raise Refusal(f"staging the update failed ({e})") from e
 
 
@@ -518,9 +595,9 @@ def _swap_forward(app_dir: Path, staging: Path, backup: Path,
                   state: _SwapState) -> None:
     """The transactional forward walk; each step names itself in its error.
 
-    app -> {app}.old, then .new -> app, the marker copied (never moved) from
-    the backup so both trees hold it, and finally Data back from the backup
-    into the live folder - the zip never carried it.
+    app -> {app}.old, then the staged .new tree (which already carries its own
+    marker copy) -> app, and finally Data back from the backup into the live
+    folder - the zip never carried it.
     """
     try:
         # 1. The old tree retires to the backup name (its Data rides along).
@@ -529,20 +606,12 @@ def _swap_forward(app_dir: Path, staging: Path, backup: Path,
         raise OSError(f"retiring the app folder to the backup tree: {e}") from e
     state.moved_old = True
     try:
-        # 2. The staged tree takes the live name.
+        # 2. The staged tree takes the live name, marker already in place.
         _rename(staging, app_dir)
     except OSError as e:
         raise OSError(f"lifting the staged tree into place: {e}") from e
     state.moved_new = True
-    try:
-        # 3. The marker is COPIED, never moved - the backup stays
-        #    self-sufficient for a manual rollback.
-        shutil.copyfile(backup / pc.PORTABLE_MARKER_FILE,
-                        app_dir / pc.PORTABLE_MARKER_FILE)
-    except OSError as e:
-        raise OSError(f"copying the portable marker into the new tree: {e}") from e
-    state.copied_flag = True
-    # 4. The user's store moves into the new tree - last, so earlier
+    # 3. The user's store moves into the new tree - last, so earlier
     #    failures leave it riding with the backup untouched.
     data = backup / pc.PORTABLE_DATA_DIR_NAME
     if data.is_dir():
@@ -559,6 +628,11 @@ def _rollback(swapping: _SwapState, backup: Path,
     """Reverse every completed forward step; report the manual recovery when
     even the reversal fails.
 
+    The forward walk moves the user's store into the live tree last, so a
+    rollback may delete that tree or rename the backup back only once Data
+    is safely back under the backup: removing the live tree while the store
+    still sits inside it would delete the user's data.
+
     The report has to be truthful about how far the run got: a failure on the
     FIRST move leaves the folder exactly as it was, and telling the user the
     swap was "reversed" (or that the previous version is "back in place") for
@@ -566,39 +640,57 @@ def _rollback(swapping: _SwapState, backup: Path,
     swap. The technical cause keeps its place in the log either way.
     """
     touched = (swapping.moved_old or swapping.moved_new
-               or swapping.copied_flag or swapping.moved_data)
+               or swapping.moved_data)
     problems: List[str] = []
-    try:
-        if swapping.moved_data:
+    data_evacuated = True
+    if swapping.moved_new and (app_dir / pc.PORTABLE_DATA_DIR_NAME).exists():
+        # The live tree is the new one, so before it can be deleted the
+        # store must be back under the backup. That includes Data a racing
+        # boot restored into the live tree while the forward walk was
+        # paused - moved_data stays false then, yet the only store lives
+        # inside the tree about to be removed. If the reverse rename cannot
+        # put it under the backup, leave both trees in place.
+        try:
             _rename(app_dir / pc.PORTABLE_DATA_DIR_NAME,
                     backup / pc.PORTABLE_DATA_DIR_NAME)
             swapping.moved_data = False
-    except OSError as e:
-        problems.append(f"Data could not be moved back under {backup.name} "
-                        f"({e}); it is still inside {app_dir.name}")
-    try:
-        if swapping.moved_new:
-            # The live tree is the staged NEW tree: no user data was ever in
-            # it (swap-owned names never extract, Data was just moved back
-            # out), so removing it deletes nothing of the user's.
-            _rmtree(app_dir)
-            swapping.moved_new = False
-    except OSError as e:
-        problems.append(f"could not remove the failed new tree inside "
-                        f"{app_dir} ({e})")
-    try:
-        if swapping.moved_old:
-            _rename(backup, app_dir)
-            swapping.moved_old = False
-    except OSError as e:
-        problems.append(f"the previous version could not be moved back from "
-                        f"{backup} ({e})")
+        except OSError as e:
+            data_evacuated = False
+            problems.append(
+                f"Data could not be moved back under {backup.name} ({e}); it is "
+                f"still inside {app_dir.name} and both folders were left in place")
+    if data_evacuated:
+        try:
+            if swapping.moved_new:
+                # The live tree is the staged NEW tree: no user data was ever
+                # in it (swap-owned names never extract, and Data was just
+                # moved back out), so removing it deletes nothing of the
+                # user's.
+                _rmtree(app_dir)
+                swapping.moved_new = False
+        except OSError as e:
+            problems.append(f"could not remove the failed new tree inside "
+                            f"{app_dir} ({e})")
+        try:
+            if swapping.moved_old:
+                _rename(backup, app_dir)
+                swapping.moved_old = False
+        except OSError as e:
+            problems.append(f"the previous version could not be moved back from "
+                            f"{backup} ({e})")
 
     if problems:
+        if data_evacuated:
+            recovery = (f"manual recovery: sort out the leftovers named above, "
+                        f"then rename {backup} back to {app_dir}, and start "
+                        f"ShamsiTray")
+        else:
+            recovery = (f"manual recovery: move "
+                        f"{app_dir / pc.PORTABLE_DATA_DIR_NAME} into {backup}, "
+                        f"move the failed new tree out of {app_dir}, rename "
+                        f"{backup} back to {app_dir}, and start ShamsiTray")
         reason = [f"The update failed and could not restore the previous "
-                  f"version automatically: {cause}."] + problems + [
-            f"manual recovery: sort out the leftovers named above, then "
-            f"rename {backup} back to {app_dir}, and start ShamsiTray"]
+                  f"version automatically: {cause}."] + problems + [recovery]
         _log("ROLLBACK FAILED:\n    " + "\n    ".join(reason))
         return FAILED_UNRESTORED_EXIT, "\n\n".join(reason)
 
@@ -618,10 +710,6 @@ def _rollback(swapping: _SwapState, backup: Path,
         f"The update failed: {_failure_phrase(cause, sharing)}\n\n"
         f"The previous version is back in place and ShamsiTray was not "
         f"changed. {_IN_USE_ADVICE if sharing else 'Check for updates again later.'}")
-
-
-_IN_USE_ADVICE = ("Close any window, editor or antivirus scan that is using "
-                  "that folder, then check for updates again.")
 
 
 def _failure_phrase(cause: str, sharing: bool) -> str:
@@ -645,6 +733,8 @@ def _postconditions(app_dir: Path, record: dict, had_data: bool,
                         f"{record['target_version']}")
     if not (app_dir / pc.PORTABLE_MARKER_FILE).is_file():
         problems.append("the portable marker is missing from the new tree")
+    if not (app_dir / pc.STAGING_MARKER_NAME).is_file():
+        problems.append("the staged tree's ownership marker is missing")
     if had_data and not (app_dir / pc.PORTABLE_DATA_DIR_NAME).is_dir():
         problems.append("the Data folder is missing from the new tree")
     if had_settings and not (app_dir / pc.PORTABLE_DATA_DIR_NAME
@@ -655,56 +745,116 @@ def _postconditions(app_dir: Path, record: dict, had_data: bool,
     return None
 
 
-def _launch(app_dir: Path) -> Tuple[Optional[subprocess.Popen], Optional[str]]:
-    """Start the new tree's exe; return (process, None) or (None, reason)."""
+def _launch(app_dir: Path, token: str) -> Tuple[Optional[subprocess.Popen], Optional[str]]:
+    """Start the new tree's exe with its readiness token; (process, reason)."""
     exe = app_dir / pc.APP_EXE_NAME
+    env = pc.sanitized_launch_env()
+    env[pc.UPDATE_READY_TOKEN_ENV] = token
     try:
-        proc = _popen([str(exe)], cwd=str(app_dir),
-                      env=pc.sanitized_launch_env(), close_fds=True)
+        proc = _popen([str(exe)], cwd=str(app_dir), env=env, close_fds=True)
     except OSError as e:
         return None, f"the updated app could not be started ({e})"
     return proc, None
 
 
-def _launch_confirmed(proc: subprocess.Popen) -> Optional[str]:
+def _terminate_launched(proc: subprocess.Popen) -> bool:
+    """Stop a launched boot that failed to confirm readiness; True only once
+    its exit is confirmed. Terminate, then kill, each followed by a bounded
+    wait: an unconfirmed exit must never hand the tree to a rollback."""
+    def _exited() -> bool:
+        try:
+            return proc.poll() is not None
+        except Exception:
+            return False
+
+    for stop in ("terminate", "kill"):
+        stopper = getattr(proc, stop, None)
+        if stopper is not None:
+            try:
+                stopper()
+            except Exception:
+                pass
+        try:
+            if proc.wait(timeout=_TERMINATE_WAIT_S) is not None or _exited():
+                return True
+        except Exception:
+            pass
+        if _exited():
+            return True
+    return _exited()
+
+
+def _remove_ready_file(token: str) -> None:
+    try:
+        pc.update_ready_path(token).unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def _confirm_seconds() -> str:
+    """The confirm window as the user-facing notice words it (never 0)."""
+    return f"{LAUNCH_CONFIRM_MS / 1000:g}"
+
+
+def _launch_confirmed(proc: subprocess.Popen, token: str) -> Optional[str]:
     """None = a boot that stands; else the failure reason.
 
-    The two verdicts that stand: still alive after the window, or the
-    single-instance contention exit. A tray copy that reports "another
-    instance already runs" is only ever the updated tree's successor, so
-    the update itself holds and no rollback is due - that is
-    pc.ALREADY_RUNNING_EXIT, and rc 0 deliberately does NOT share its
-    luck: a tray app has no business quitting seconds after boot.
+    The one verdict that stands: the launched boot wrote the readiness file
+    after its startup checks (assets, fonts, settings, tray show). Process
+    survival alone is NOT success - a tray boot stuck waiting or about to
+    fail its checks would otherwise let the updater commit an update that
+    never started. ``ALREADY_RUNNING_EXIT`` is NOT readiness either: the
+    child never ran its startup checks because another instance holds the
+    lock. A manual boot arriving once the updater owns the folder yields
+    before taking that lock (``await_update_ready``), so contention here is
+    reported as unconfirmed - the caller leaves the tree applied and never
+    rolls back under a live instance. A readiness failure with no contender
+    terminates the launched process best-effort before the caller rolls the
+    swap back.
     """
     deadline = time.monotonic() + LAUNCH_CONFIRM_MS / 1000
-    while True:
-        rc = proc.poll()
-        if rc is not None:
-            if rc == pc.ALREADY_RUNNING_EXIT:
-                _log("launched copy reported the contention exit: another "
-                     "instance already runs the updated tree")
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                if rc == pc.ALREADY_RUNNING_EXIT:
+                    raise _UnconfirmedContention(
+                        "another ShamsiTray instance already holds the "
+                        "instance lock, so the updated startup was not "
+                        "confirmed - the update was left applied; close the "
+                        "running instance and start ShamsiTray again")
+                # Including rc 0: a tray app has no business quitting seconds
+                # after boot, so an instant clean exit is an instant crash.
+                return (f"the updated app exited within the first "
+                        f"{_confirm_seconds()} seconds (code {rc})")
+            if pc.update_ready_confirmed(token):
+                _log("launched copy confirmed startup readiness")
                 return None
-            # Including rc 0: a tray app has no business quitting seconds
-            # after boot, so an instant clean exit is an instant crash.
-            return (f"the updated app exited within the first "
-                    f"{LAUNCH_CONFIRM_MS // 1000} seconds (code {rc})")
-        if time.monotonic() >= deadline:
-            return None
-        time.sleep(_LAUNCH_POLL_INTERVAL_S)
+            if time.monotonic() >= deadline:
+                if _terminate_launched(proc):
+                    return (f"the updated app did not confirm it finished "
+                            f"starting within the first "
+                            f"{_confirm_seconds()} seconds")
+                raise _UnconfirmedLaunch(
+                    "the updated app did not confirm it finished starting "
+                    f"within the first {_confirm_seconds()} seconds and could "
+                    "not be confirmed exited - the update was left applied; "
+                    "close ShamsiTray and start it again")
+            time.sleep(_LAUNCH_POLL_INTERVAL_S)
+    finally:
+        _remove_ready_file(token)
 
 
 # --- outcome plumbing ---------------------------------------------------------
 
 def _finish_success(app_dir: Path, record: dict) -> Tuple[int, str]:
     _unlink_best_effort(_record_path_for(app_dir))
-    _unlink_best_effort(Path(record["updater_temp_path"]))
-    # The payload did its job. Its temp-dir home is the app's own choice
-    # (update_checker.update_download_path), and the gate keeps a corrupted
-    # record from naming an arbitrary file; a download that predates the
-    # temp-dir rule sits in the user's Downloads and is theirs to keep.
-    payload = pc.contained_temp_file(record.get("zip_path"))
-    if payload is not None:
-        _unlink_best_effort(payload)
+    temp_copy = pc._contained_temp_copy(record, app_dir)
+    if temp_copy is not None:
+        _unlink_best_effort(temp_copy)
+    # The payload is shared by release filename under the temp dir, so another
+    # portable copy staging the same release still owns it; only this run's
+    # record and temp updater copy are ours to remove.
     _log(f"updated; previous version kept at "
          f"{_paths_for(app_dir)[1]} for manual rollback")
     return UPDATED_EXIT, ""
@@ -712,15 +862,41 @@ def _finish_success(app_dir: Path, record: dict) -> Tuple[int, str]:
 
 def _update(app_dir: Path) -> Tuple[int, str]:
     """The whole run against one app folder; raises Refusal pre-swap."""
+    try:
+        with pc.updater_run_lock(app_dir):
+            return _update_under_lock(app_dir)
+    except pc.UpdaterBusyError as e:
+        raise Refusal(str(e)) from None
+
+
+def _update_under_lock(app_dir: Path) -> Tuple[int, str]:
     _check_tree(app_dir)
     record, record_path = _read_record(app_dir)
     staging, backup = _paths_for(app_dir)
     _log(f"update run: app_dir={app_dir} staging={staging.name} "
          f"target=v{record['target_version']} state={record['state']}")
+    try:
+        # The per-copy ownership marker lives BESIDE the app folder so the
+        # swap's tree renames never carry it away; a racing boot checks it
+        # while the record is temporarily absent mid-swap.
+        pc.write_update_owner(app_dir, record["updater_temp_path"],
+                              record["target_version"])
+    except OSError as e:
+        raise Refusal(f"could not record updater ownership beside {app_dir} "
+                      f"({e}) - nothing was changed") from e
+    try:
+        return _apply_update(app_dir, record, record_path, staging, backup)
+    finally:
+        if not pc.remove_update_owner(app_dir):
+            _log(f"could not remove the updater ownership marker beside {app_dir}")
 
-    _sweep_stale_updater_copy(record)
+
+def _apply_update(app_dir: Path, record: dict, record_path: Path,
+                  staging: Path, backup: Path) -> Tuple[int, str]:
+    """The staged apply itself, under a visible ownership marker."""
+    _sweep_stale_updater_copy(record, app_dir)
     with _verify_zip(record) as zf:
-        _verify_space(app_dir, record)
+        _verify_space(app_dir, zf)
         _stage_new_tree(staging, record, app_dir, zf)
 
     _write_record(record_path, record, "applying")
@@ -732,13 +908,17 @@ def _update(app_dir: Path) -> Tuple[int, str]:
     try:
         _wait_pid_exit(record["pid"], PARENT_EXIT_TIMEOUT_MS)
     except TimeoutError:
-        # Nothing was touched: put the staged record back so a later boot
-        # re-offers the same staged update instead of counting a failure.
+        # Nothing was touched: remove this attempt's extracted staging tree
+        # (it is ours alone - never the live tree or .old) and put the staged
+        # record back so the staged state stays truthful (the next boot does
+        # not re-offer it - close the app and check for updates again).
+        _rmtree_best_effort(staging)
         _write_record(record_path, record, "staged")
         raise Refusal(
             f"the running ShamsiTray did not exit within "
             f"{PARENT_EXIT_TIMEOUT_MS // 1000} seconds - the update was not "
-            "attempted and nothing changed; close the app and try again")
+            "attempted and nothing changed; close the app and check for "
+            "updates again")
 
     swapping = _SwapState()
 
@@ -773,17 +953,41 @@ def _update(app_dir: Path) -> Tuple[int, str]:
                                  f"({post_failure})")
         return fail(code, reason)
 
-    proc, launch_failure = _launch(app_dir)
+    # The staged tree is proven and live: drop the staging sentinel so the
+    # published app folder carries no updater bookkeeping.
+    _unlink_best_effort(app_dir / pc.STAGING_MARKER_NAME)
+
+    token = pc.new_update_token()
+    proc, launch_failure = _launch(app_dir, token)
     if launch_failure is not None:
         code, reason = _rollback(swapping, backup, app_dir,
                                  launch_failure)
         return fail(code, reason)
-    boot_failure = _launch_confirmed(proc)
+    try:
+        boot_failure = _launch_confirmed(proc, token)
+    except (_UnconfirmedContention, _UnconfirmedLaunch) as e:
+        # Another boot may own the tree, or the launched child may still be
+        # alive using it; never roll back under it. Mark the record dead so
+        # no later boot waits on this updater, and leave the applied tree
+        # for the next boot's heal to consume.
+        _log(str(e))
+        _write_record(record_path, record, "failed")
+        return REFUSED_EXIT, str(e)
     if boot_failure is not None:
         _log(boot_failure)
         code, reason = _rollback(swapping, backup, app_dir,
                                  boot_failure)
         return fail(code, reason)
+
+    # The launched copy confirmed readiness, so the retired tree is final.
+    # Mark it as this installation's own before the ownership marker goes away
+    # in finally: a later boot may delete it only with that proof, while a
+    # failure here leaves the backup in place for the user to keep or move.
+    try:
+        pc.write_retired_backup_marker(backup, record["target_version"])
+    except OSError as e:
+        _log(f"could not mark the retired backup {backup} ({e}); it will be "
+             "kept beside the app")
 
     return _finish_success(app_dir, record)
 
@@ -834,7 +1038,7 @@ def run(argv: Optional[List[str]] = None) -> int:
         _log(f"UNEXPECTED ERROR:\n{traceback_text}")
         code, reason = REFUSED_EXIT, ("unexpected updater error - nothing "
                                       "may have been changed; see "
-                                      f"%TEMP%\\{_UPDATER_LOG_NAME}")
+                                      f"{_log_path()}")
 
     if code == UPDATED_EXIT:
         _log("outcome: updated")

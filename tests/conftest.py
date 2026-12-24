@@ -92,6 +92,16 @@ def no_stray_network_checks(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def redirect_boot_failure_log(tmp_path, monkeypatch):
+    """Boot-failure diagnostics stay in the test's temp dir, never the host's."""
+    import portable_common as pc
+
+    monkeypatch.setattr(pc, "boot_log_path",
+                        lambda: tmp_path / pc.BOOT_LOG_NAME)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def silent_reminder_pings(monkeypatch):
     """Keep the reminder card's ping off the host audio in tests.
 
@@ -163,6 +173,11 @@ def redirect_shared_log_handlers(tmp_path, monkeypatch):
     layout as their family's logs dir, so content assertions keep reading
     APP_CONFIG.LOG_FILE_PATH as they always did.
 
+    Module loggers created before this fixture already carry the previous
+    shared handler instances, so they are rebound to this test's handlers
+    too; teardown restores their original handlers and closes the test-owned
+    ones - a later test must never retain an earlier sink.
+
     A module that configures its logger in its own body (setup_logging at
     import time) already holds the handlers built before this fixture ran, so
     the class swap alone would leave those aimed at the developer's real file:
@@ -179,6 +194,7 @@ def redirect_shared_log_handlers(tmp_path, monkeypatch):
     def redirected_handler(path, *args, **kwargs):
         return real_handler_cls(sink, *args, **kwargs)
 
+    old_shared = list(logger_module._shared_handlers)
     monkeypatch.setattr(logger_module, "RotatingFileHandler", redirected_handler)
     monkeypatch.setattr(logger_module, "_shared_handlers", [])
     for configured in logging.root.manager.loggerDict.values():
@@ -188,6 +204,35 @@ def redirect_shared_log_handlers(tmp_path, monkeypatch):
             if isinstance(handler, logging.FileHandler):
                 handler.close()
                 handler.baseFilename = sink
+
+    formatter = logger_module.QLoggingFormatter(
+        '[%(levelname)s] %(asctime)s - %(name)s - %(message)s')
+    test_shared = list(logger_module._get_shared_handlers(formatter))
+    saved_handlers = {}
+    for logger in list(logging.Logger.manager.loggerDict.values()):
+        if not isinstance(logger, logging.Logger):
+            continue
+        handlers = list(logger.handlers)
+        saved_handlers[logger] = handlers
+        if any(handler in old_shared for handler in handlers):
+            logger.handlers[:] = list(test_shared)
+    try:
+        yield
+    finally:
+        for logger in list(logging.Logger.manager.loggerDict.values()):
+            if not isinstance(logger, logging.Logger):
+                continue
+            if logger in saved_handlers:
+                logger.handlers[:] = saved_handlers[logger]
+            else:
+                logger.handlers[:] = [
+                    handler for handler in logger.handlers
+                    if handler not in test_shared]
+        for handler in test_shared:
+            try:
+                handler.close()
+            except Exception:
+                pass
 
 
 @pytest.fixture
@@ -344,9 +389,16 @@ def hold_static_dialogs(monkeypatch):
     them at its own teardown, and holding their wrappers turns that close into a
     RuntimeError on a dead shell - the parent chain dies mid-run either way,
     so there is nothing left for the interpreter to trip over.
+
+    Dialogs the production code pinned itself (the static flows and the
+    controller's prompts, via pin_dialog_wrappers) stay out of the hold too:
+    the app-level list retains them for the whole session, and duplicating
+    that retention here would mask a dropped production pin - the static-flow
+    test asserts the app list directly instead (test_new_windows.py).
     """
     from pytestqt.qtbot import QtBot
 
+    import ui.widgets.confirm_dialog as confirm_dialog_module
     from ui.widgets.confirm_dialog import ConfirmDialog
 
     # Identity keys, not references: pytest-qt resolves its weakrefs to close
@@ -376,15 +428,18 @@ def hold_static_dialogs(monkeypatch):
     yield
     import shiboken6
 
-    # Drop both the wrappers pytest-qt manages (their C++ side is already gone
-    # by now, deleted mid-run, and holding them would trip its close pass) and
-    # any C++-deleted shells the rest of the session produced. What survives is
-    # exactly the static-flow set the interpreter cannot tear down safely.
-    # Two live objects cannot share an id, and a held dialog keeps its id while
-    # it is alive, so an id reissued to some new widget can never match here.
+    # Drop the wrappers pytest-qt manages (their C++ side is already gone
+    # by now, deleted mid-run, and holding them would trip its close pass),
+    # any C++-deleted shells the rest of the session produced, and everything
+    # production pinned itself (the app-level list owns that retention). What
+    # survives is exactly the un-pinned set the interpreter cannot tear down
+    # safely. Two live objects cannot share an id, and a held dialog keeps its
+    # id while it is alive, so an id reissued to some new widget can never
+    # match here.
     _HELD_DIALOGS[:] = [dialog for dialog in _HELD_DIALOGS
                         if id(dialog) not in marked_ids
-                        and shiboken6.isValid(dialog)]
+                        and shiboken6.isValid(dialog)
+                        and dialog not in confirm_dialog_module._DIALOG_WRAPPERS]
 
 
 def pytest_sessionfinish(session, exitstatus):

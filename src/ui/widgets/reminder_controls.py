@@ -417,6 +417,16 @@ class _ChipButton(KeyboardFocusRingMixin, TooltipButton):
         self.setCheckable(False)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        # QAbstractButton::focusInEvent calls fixFocusPolicy(), which
+        # overwrites the exclusive group's selection-derived policies. The
+        # picker restores them after native focus settles (see below).
+        self._restore_focus_policies = None
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        restore = self._restore_focus_policies
+        if callable(restore):
+            restore()
 
     def keyPressEvent(self, event):
         """Enter picks the chip like Space does.
@@ -425,11 +435,12 @@ class _ChipButton(KeyboardFocusRingMixin, TooltipButton):
         auto-default rule); these chips live in the card and the wide
         editor's form, so the key fell through to the editor above - where
         it now means «تأیید» on the reminder page. A focused chip must answer
-        the one key every user tries on a button.
+        the one key every user tries on a button, and a held key must stay
+        consumed without activating again.
         """
-        if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
-                and not event.isAutoRepeat()):
-            self.click()
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not event.isAutoRepeat():
+                self.click()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -536,6 +547,20 @@ class _HoldStepButton(_ChipButton):
     hold_started = Signal()
     hold_stopped = Signal()
     commit_requested = Signal()
+
+    def _cancel_hold(self) -> None:
+        """End a hold whose release will no longer reach this button."""
+        if self.isDown():
+            self.setDown(False)
+            self.hold_stopped.emit()
+
+    def focusOutEvent(self, event):
+        self._cancel_hold()
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event):
+        self._cancel_hold()
+        super().hideEvent(event)
 
     def mousePressEvent(self, event):
         # A press on a button that already holds keyboard focus never
@@ -766,6 +791,7 @@ class LeadChipPicker(QWidget):
             self._chips[days] = chip
             self._chips_flow.addWidget(chip)
         self._custom_chip = _ChipButton(CUSTOM_LEAD_CAPTION)
+        self._custom_chip._restore_focus_policies = self._sync_chip_focus_policies
         self._custom_chip.setCheckable(True)
         self._custom_chip.setFixedHeight(self.CHIP_HEIGHT_PX)
         self._custom_chip_width = chip_width_for_caption(
@@ -835,7 +861,7 @@ class LeadChipPicker(QWidget):
 
         The value box between them is deliberately NOT a member: it is a text
         field, and this app keeps text fields out of the arrow graph so the
-        caret keys stay theirs (ui/widgets/arrow_navigation.py). Tab is how the box is
+        caret keys stay theirs. Tab is how the box is
         reached, and inside it ↑/↓ step the lead.
         """
         return [ArrowMember(self._plus_button),
@@ -843,6 +869,7 @@ class LeadChipPicker(QWidget):
 
     def _make_chip(self, days: int) -> _ChipButton:
         chip = _ChipButton(reminder_lead_short_label(days))
+        chip._restore_focus_policies = self._sync_chip_focus_policies
         chip.setCheckable(True)
         chip.setFixedHeight(self.CHIP_HEIGHT_PX)
         self._chip_widths[days] = chip_width_for_caption(chip.text(),
@@ -2055,6 +2082,46 @@ class TimeField(QWidget):
         if hour > 23 or minute > 59:
             return None
         return f"{hour:02d}:{minute:02d}"
+
+    def raw_cells(self):
+        """The displayed cell texts and the restore seed, for a draft.
+
+        ``time()`` only answers a complete clock, so a half-typed draft
+        needs this raw form to come back torn instead of inheriting whatever
+        the next load happened to leave in the field."""
+        return (self._hour_cell.text(), self._minute_cell.text(),
+                self._last_valid)
+
+    def restore_raw_cells(self, raw) -> None:
+        """Put a captured :meth:`raw_cells` state back, silently.
+
+        Unlike ``set_time`` this keeps a torn draft torn - the cells hold
+        exactly the digits the user left, and focus-out restores an empty
+        cell from the captured seed, not from a stored event's clock."""
+        if not (isinstance(raw, (tuple, list)) and len(raw) == 3):
+            return
+        hour_text, minute_text, last_valid = raw
+        if not (isinstance(hour_text, str) and isinstance(minute_text, str)
+                and isinstance(last_valid, str)):
+            return
+        self._writing = True
+        try:
+            self._hour_cell.setText(hour_text)
+            self._minute_cell.setText(minute_text)
+        finally:
+            self._writing = False
+        self._last_valid = self._canonical_seed(last_valid)
+        self._emitted = self.time()
+
+    @staticmethod
+    def _canonical_seed(value: str) -> str:
+        parts = _latin_digits(str(value)).split(":")
+        hour = minute = None
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            hour, minute = int(parts[0]), int(parts[1])
+        if hour is not None and hour <= 23 and minute <= 59:
+            return f"{hour:02d}:{minute:02d}"
+        return "09:00"
 
     def focus(self) -> None:
         """Put the cursor where a torn value lives: the first incomplete

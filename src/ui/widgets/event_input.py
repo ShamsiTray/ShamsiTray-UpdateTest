@@ -36,11 +36,12 @@ date-level card and the event manager's per-row dialog both ask.
 """
 import datetime
 import jdatetime
+import unicodedata
 from typing import Callable, Iterable, Optional
 
 from PySide6.QtCore import QEvent, QSize, Qt, Signal, QRegularExpression, QTimer
-from PySide6.QtGui import (QColor, QFont, QFontMetrics, QKeyEvent, QPainter,
-                           QRegularExpressionValidator, QTextOption)
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QKeyEvent, QKeySequence,
+                           QPainter, QRegularExpressionValidator, QTextOption)
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
                                QLineEdit, QPushButton, QScrollArea,
                                QStackedWidget, QStyle, QTextEdit, QVBoxLayout,
@@ -125,12 +126,24 @@ DAY_ACCESSIBLE_NAME = "روز"
 # moves it there), and a reader must be able to say where it landed - an
 # unnamed focusable pane announces as nothing.
 CARD_ACCESSIBLE_NAME = "کارت رویداد"
-# Modifiers that turn a press into a command rather than text: such a key
-# stays the opening seat's own, so the window's shortcuts keep it and nothing
-# lands in the text box behind the user's back.
+# Modifiers that usually turn a press into a command rather than text: such
+# a key stays the opening seat's own, except the AltGr shape that types a
+# character and the standard edit commands forwarded to the text box.
 _TEXT_ENTERING_MODIFIERS = (Qt.KeyboardModifier.ControlModifier
                             | Qt.KeyboardModifier.AltModifier
                             | Qt.KeyboardModifier.MetaModifier)
+# The standard edit commands the opening seat hands to the text box so
+# Ctrl+A / Ctrl+V / Ctrl+Z and friends work before the caret is armed.
+_EDIT_COMMANDS = (QKeySequence.StandardKey.Copy,
+                  QKeySequence.StandardKey.Cut,
+                  QKeySequence.StandardKey.Paste,
+                  QKeySequence.StandardKey.Undo,
+                  QKeySequence.StandardKey.Redo,
+                  QKeySequence.StandardKey.SelectAll,
+                  QKeySequence.StandardKey.Delete)
+# ``str.isprintable()`` rejects a space and the zero-width joiners a Persian
+# event types as text; only these categories are not typed characters.
+_NON_TEXT_CATEGORIES = ("Cc", "Cs", "Co", "Cn", "Zl", "Zp")
 # The reminder sub-page's own seat, one page in: opening the page lands the
 # keyboard here so the first Tab enters the picker at its selection, and a
 # reader hears the page rather than an unnamed pane.
@@ -190,6 +203,16 @@ class _RingButton(KeyboardFocusRingMixin, QPushButton):
     """The editor's dialog buttons: the accent/danger recipes' keyboard-only
     focus ring reads this class's focus-reason property, so a click never
     outlines the button."""
+
+    activate_on_return = True
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if self.activate_on_return and not event.isAutoRepeat():
+                self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class RTLTextEdit(QTextEdit):
@@ -698,10 +721,32 @@ class _PinnedStack(QStackedWidget):
         return hint
 
 
+def _is_altgr_text(modifiers) -> bool:
+    """True for the modifier shape an AltGr key delivers.
+
+    Windows reports AltGr as Ctrl+Alt (and X11 can set GroupSwitchModifier);
+    those carry a typed character and must not be read as a command."""
+    if modifiers & Qt.KeyboardModifier.GroupSwitchModifier:
+        return True
+    ctrl_alt = (Qt.KeyboardModifier.ControlModifier
+                | Qt.KeyboardModifier.AltModifier)
+    return ((modifiers & ctrl_alt) == ctrl_alt
+            and not (modifiers & Qt.KeyboardModifier.MetaModifier))
+
+
+def _is_edit_command(event) -> bool:
+    return any(event.matches(command) for command in _EDIT_COMMANDS)
+
+
+def _is_text_character(event) -> bool:
+    text = event.text()
+    return bool(text) and all(
+        unicodedata.category(ch) not in _NON_TEXT_CATEGORIES for ch in text)
+
+
 class _EntrySeat(QWidget):
-    """The editor's opening seat: focus lands here, and the first printable
-    key hands the keyboard - with the character that was typed - to the text
-    box.
+    """The editor's opening seat: focus lands here, and the first typed
+    character - or standard edit command - moves the keyboard to the text box.
 
     The seat keeps the opening state free of an armed caret: an edit opens
     with the event's own text already in the box, and a caret parked at its
@@ -709,9 +754,14 @@ class _EntrySeat(QWidget):
     only opened to read. A user who opened the editor to write, though,
     starts writing at once - no Tab and no click on the box first.
 
-    Only bare printable keys travel. A modified key (Ctrl+C, Ctrl+Z, a
-    window shortcut) and every non-printing one (Tab, the arrows, Esc) stay
-    the seat's own, so the walk and the editor's key handling are unchanged.
+    Bare text-entry keys (including spaces, the Persian half-space and
+    AltGr-produced characters) travel with their character so the first
+    keystroke lands in the box. The standard edit commands (copy, cut, paste,
+    undo, redo, select-all, delete) also travel there, so they work before
+    the caret is armed. Every other modified key - the window's and editor's
+    own shortcuts (Ctrl+W, Ctrl+F, Ctrl+N, Ctrl+G, Ctrl+PgUp/PgDown, ...) -
+    and every non-printing key (Tab, the arrows, Esc) stay the seat's own,
+    so the walk and the editor's key handling are unchanged.
     """
 
     def __init__(self, editor: "EventInputWidget"):
@@ -719,9 +769,12 @@ class _EntrySeat(QWidget):
         self._editor = editor
 
     def keyPressEvent(self, event):
-        text = event.text()
-        if text and text.isprintable() and not (
-                event.modifiers() & _TEXT_ENTERING_MODIFIERS):
+        if _is_edit_command(event):
+            self._type_into_text_box(event)
+            return
+        if (_is_text_character(event)
+                and (not (event.modifiers() & _TEXT_ENTERING_MODIFIERS)
+                     or _is_altgr_text(event.modifiers()))):
             self._type_into_text_box(event)
             return
         super().keyPressEvent(event)
@@ -1069,7 +1122,7 @@ class EventInputWidget(QWidget):
         self.entry_focus.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _install_arrow_maps(self) -> None:
-        """The editor's declared lines (ui/widgets/arrow_navigation.py).
+        """The editor's declared lines.
 
         The text box, the recurrence combo and the date row's fields keep
         their own arrow walks, so they are never part of a line. The wide
@@ -1398,7 +1451,7 @@ class EventInputWidget(QWidget):
             # has no place on the notice line here.
             self.lead_picker.clear_limit_attempt()
             self._reminder_page_snapshot = (
-                self.lead_picker.value(), self.time_field.time(),
+                self.lead_picker.value(), self.time_field.raw_cells(),
                 self.daily_checkbox.isChecked())
             self.save_button.setText("تأیید")
             self.cancel_button.setText("بازگشت")
@@ -1496,16 +1549,20 @@ class EventInputWidget(QWidget):
         the editor goes back to the event page, so the pill keeps reading
         the values the user last committed."""
         snapshot = self._reminder_page_snapshot
+        # Leave the page before restoring the raw clock cells: hiding the
+        # sub-page moves focus off any focused cell, and the app-level
+        # focusChanged heal would otherwise normalize a restored incomplete
+        # clock back to a complete time.
+        self._close_reminder_page()
         if snapshot is not None:
-            lead, clock, daily = snapshot
+            lead, clock_cells, daily = snapshot
             if lead is not None:
                 self.lead_picker.set_value(lead)
-            if clock is not None:
-                self.time_field.set_time(clock)
+            if clock_cells is not None:
+                self.time_field.restore_raw_cells(clock_cells)
             # The daily flag LAST: its toggled fires a hint refresh, and
             # that refresh must read the restored lead and clock.
             self.daily_checkbox.setChecked(daily)
-        self._close_reminder_page()
         self._update_reminder_hint()
 
     def _refit_after_page_change(self):
@@ -1815,11 +1872,24 @@ class EventInputWidget(QWidget):
         self._past_gate_snapshot = None
         self._auto_delete_intent = bool(remove_after_finish)
         self.text_edit.setText(text)
-        self.recurrence_combo.setCurrentIndex(
-            _RECURRENCE_VALUES.index(recurrence) if recurrence in _RECURRENCE_VALUES else 0)
         self._hint_anchor = anchor
         self._living_prefill = False
         self._living_pair = None
+        # A visible picker is authoritative for the hint, so install the new
+        # date before any reminder gate or the baseline reads it - including
+        # the recurrence write below, whose currentIndexChanged can run the
+        # past-date gate against the stale previous date. The manager resets
+        # the visible row after set_data returns; without this, the stale
+        # previous date could gate the incoming reminder off and leave the
+        # baseline holding None.
+        if anchor is not None and not self.date_row.isHidden():
+            blocked = self.date_row.blockSignals(True)
+            try:
+                self.date_row.set_date(anchor)
+            finally:
+                self.date_row.blockSignals(blocked)
+        self.recurrence_combo.setCurrentIndex(
+            _RECURRENCE_VALUES.index(recurrence) if recurrence in _RECURRENCE_VALUES else 0)
         # A new load starts a new summary story - the stale wording of
         # the previous event can never stand in for a torn clock here.
         self._last_summary_text = None
@@ -1876,6 +1946,7 @@ class EventInputWidget(QWidget):
             "reminder": self.reminder(),
             "lead": self.lead_picker.value(),
             "daily": self.daily_checkbox.isChecked(),
+            "clock_cells": self.time_field.raw_cells(),
         }
 
     def apply_editor_state(self, state) -> None:
@@ -1900,7 +1971,15 @@ class EventInputWidget(QWidget):
             # The box was ticked while the clock was still half-typed: a plain
             # load unticked it (there is no canonical reminder to show), so the
             # tick and the lead it aimed at go back, and the save guard keeps
-            # refusing until a whole clock lands.
+            # refusing until a whole clock lands. The half-typed cells ride
+            # back raw: a plain load may have left a stored event's complete
+            # clock behind, and re-ticking over it would silently restore that
+            # stored time instead of preserving the torn draft.
+            raw_clock = state.get("clock_cells")
+            if raw_clock is not None:
+                self.time_field.restore_raw_cells(raw_clock)
+            else:
+                self.time_field.set_time("")
             self.reminder_checkbox.setChecked(True)
             lead = state.get("lead")
             if lead is not None:
@@ -2182,8 +2261,9 @@ class EventInputWidget(QWidget):
         self.lead_picker.clear_limit_attempt()
         if self._reminder_stack is not None:
             self._reminder_pill.setVisible(checked)
-            if not checked:
-                self._reminder_stack.setCurrentWidget(self._reminder_home_page)
+            if (not checked
+                    and self._reminder_stack.currentWidget() is self._reminder_scroll):
+                self._close_reminder_page()
         else:
             # The whole shared panel rides the checkbox in the wide editor:
             # its headings are part of it, so nothing of the block peeks

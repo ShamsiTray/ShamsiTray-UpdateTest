@@ -76,8 +76,11 @@ def _valid_zip(path: Path) -> Path:
 def _portable_app_dir(tmp_path: Path) -> Path:
     app_dir = tmp_path / "app"
     app_dir.mkdir()
+    (app_dir / pc.PORTABLE_MARKER_FILE).write_bytes(b"")
+    (app_dir / pc.APP_EXE_NAME).write_bytes(b"stub app")
     (app_dir / pc.UPDATER_EXE_NAME).write_bytes(b"stub updater")
     (app_dir / pc.PORTABLE_DATA_DIR_NAME).mkdir()
+    (tmp_path / "Temp").mkdir(exist_ok=True)
     return app_dir
 
 
@@ -185,46 +188,60 @@ def test_a_portable_refusal_is_persian_and_carries_no_paths(tray, monkeypatch, t
 
 
 def test_every_portable_refusal_has_a_persian_reason(tmp_path, monkeypatch):
-    """All five refusal paths carry a Persian sentence for the user while the
+    """Every refusal path carries a Persian sentence for the user while the
     exception text stays the technical fact the log needs."""
     app_dir = _portable_app_dir(tmp_path)
+    monkeypatch.setattr(pc, "shared_temp_dir", lambda: tmp_path / "Temp")
     good_zip = _valid_zip(tmp_path / "update.zip")
+    good_sha = pc.sha256_file(good_zip)
     missing_zip = tmp_path / "gone.zip"
+    monkeypatch.setattr(portable_update, "_launch", lambda argv: None)
 
     def unreadable():
-        portable_update.stage_and_launch(app_dir, missing_zip, "9.9.9")
+        portable_update.stage_and_launch(app_dir, missing_zip, "9.9.9", good_sha)
+
+    def missing_marker():
+        marked = app_dir / pc.PORTABLE_MARKER_FILE
+        marked.unlink()
+        try:
+            portable_update.stage_and_launch(app_dir, good_zip, "9.9.9", good_sha)
+        finally:
+            marked.write_bytes(b"")
 
     def missing_updater():
-        bare = tmp_path / "bare"
-        bare.mkdir()
-        portable_update.stage_and_launch(bare, good_zip, "9.9.9")
+        updater = app_dir / pc.UPDATER_EXE_NAME
+        updater.unlink()
+        try:
+            portable_update.stage_and_launch(app_dir, good_zip, "9.9.9", good_sha)
+        finally:
+            updater.write_bytes(b"stub updater")
+
+    def missing_digest():
+        portable_update.stage_and_launch(app_dir, good_zip, "9.9.9", "")
+
+    def wrong_digest():
+        portable_update.stage_and_launch(app_dir, good_zip, "9.9.9", "00" * 32)
 
     def staging_refused():
-        monkeypatch.setattr(portable_update.shutil, "copy2",
-                            lambda *a, **k: (_ for _ in ()).throw(OSError(13, "denied")))
-        try:
-            portable_update.stage_and_launch(app_dir, good_zip, "9.9.9")
-        finally:
-            monkeypatch.undo()
+        with monkeypatch.context() as m:
+            m.setattr(portable_update.shutil, "copy2",
+                      lambda *a, **k: (_ for _ in ()).throw(OSError(13, "denied")))
+            portable_update.stage_and_launch(app_dir, good_zip, "9.9.9", good_sha)
 
     def record_refused():
-        monkeypatch.setattr(pc, "write_pending_record",
-                            lambda *a, **k: (_ for _ in ()).throw(OSError(13, "denied")))
-        try:
-            portable_update.stage_and_launch(app_dir, good_zip, "9.9.9")
-        finally:
-            monkeypatch.undo()
+        with monkeypatch.context() as m:
+            m.setattr(pc, "write_pending_record",
+                      lambda *a, **k: (_ for _ in ()).throw(OSError(13, "denied")))
+            portable_update.stage_and_launch(app_dir, good_zip, "9.9.9", good_sha)
 
     def launch_refused():
-        monkeypatch.setattr(portable_update, "_launch",
-                            lambda *a, **k: (_ for _ in ()).throw(OSError(5, "refused")))
-        try:
-            portable_update.stage_and_launch(app_dir, good_zip, "9.9.9")
-        finally:
-            monkeypatch.undo()
+        with monkeypatch.context() as m:
+            m.setattr(portable_update, "_launch",
+                      lambda *a, **k: (_ for _ in ()).throw(OSError(5, "refused")))
+            portable_update.stage_and_launch(app_dir, good_zip, "9.9.9", good_sha)
 
-    for trigger in (unreadable, missing_updater, staging_refused,
-                    record_refused, launch_refused):
+    for trigger in (unreadable, missing_marker, missing_updater, missing_digest,
+                    wrong_digest, staging_refused, record_refused, launch_refused):
         with pytest.raises(portable_update.PortableApplyError) as excinfo:
             trigger()
         reason = excinfo.value.user_message

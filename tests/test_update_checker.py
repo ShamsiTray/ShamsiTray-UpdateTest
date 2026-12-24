@@ -23,17 +23,19 @@ from core.update_checker import (APP_STATE_CURRENT, APP_STATE_FAILED,
                                  FAILURE_SERVER, FAILURE_SLOW, FAILURE_UNREACHABLE,
                                  HOLIDAYS_STATE_CURRENT, HOLIDAYS_STATE_FAILED,
                                  HOLIDAYS_STATE_UPDATED, HOLIDAYS_URL_ENV,
-                                 NETWORK_TIMEOUT_MS, RATE_LIMIT_FALLBACK_S,
+                                 NETWORK_TIMEOUT_MS, PORTABLE_ZIP_ASSET_PREFIX,
+                                 PORTABLE_ZIP_ASSET_SUFFIX, RATE_LIMIT_FALLBACK_S,
                                  RELEASE_NOTES_LINE_CHARS, RELEASE_NOTES_MAX_LINES,
                                  RELEASE_NOTES_VIEW_LINES,
                                  RELEASE_SOURCE_API, RELEASE_SOURCE_FEED,
                                  UpdateCache, UpdateChecker,
-                                 _content_range_start,
-                                 classify_network_failure, clear_applied_installer,
-                                 digest_hex, is_newer_version, is_prerelease_tag,
+                                 _content_range_start, _find_update_asset,
+                                 classify_network_failure,
+                                 clear_applied_installer, digest_hex,
+                                 is_newer_version, is_prerelease_tag,
                                  is_safe_download_url, is_valid_sha256,
-                                 parse_release_feed,
-                                 rate_limit_wait, release_asset_url,
+                                 parse_release_feed, rate_limit_wait,
+                                 release_asset_url,
                                  release_notes_excerpt, should_notify,
                                  update_download_path)
 from utils.json_settings import JsonSettings
@@ -878,7 +880,8 @@ def test_find_update_asset_matching_rules():
 
 
 def test_find_update_asset_prefers_tag_version():
-    """UPD-2: with duplicate installer assets, the release's own version wins."""
+    """UPD-2: with duplicate installer assets, the release's own version wins,
+    matched as a complete version token so v1.4.1 never selects v1.4.10."""
     payload = {"tag_name": "v99.0.0", "assets": [
         {"name": "ShamsiTraySetup-98.0.0.exe", "browser_download_url": "stale"},
         {"name": "ShamsiTraySetup-99.0.0.exe", "browser_download_url": "fresh"},
@@ -888,7 +891,36 @@ def test_find_update_asset_prefers_tag_version():
     no_tag = {"assets": payload["assets"]}
     assert UpdateChecker._find_update_asset(no_tag)["name"] == "ShamsiTraySetup-98.0.0.exe"
     other = {"tag_name": "v100.0.0", "assets": payload["assets"]}
-    assert UpdateChecker._find_update_asset(other)["name"] == "ShamsiTraySetup-98.0.0.exe"
+    assert UpdateChecker._find_update_asset(other) is None
+    # A version token must match in full: 1.4.1 is not a prefix-match for 1.4.10.
+    boundary = {"tag_name": "v1.4.1", "assets": [
+        {"name": "ShamsiTraySetup-1.4.10.exe", "browser_download_url": "future"},
+        {"name": "ShamsiTraySetup-1.4.1.exe", "browser_download_url": "fresh"},
+    ]}
+    assert UpdateChecker._find_update_asset(boundary)["name"] == \
+        "ShamsiTraySetup-1.4.1.exe"
+    no_exact = {"tag_name": "v1.4.1", "assets": [
+        {"name": "ShamsiTraySetup-1.4.10.exe", "browser_download_url": "future"},
+    ]}
+    assert UpdateChecker._find_update_asset(no_exact) is None
+
+
+def test_find_update_asset_rejects_a_conflicting_version_on_a_sole_zip():
+    """A release that only lists another version's portable zip must not offer
+    it: the updater refuses an executable whose version differs from the target."""
+    payload = {"tag_name": "v1.4.2", "assets": [
+        {"name": "ShamsiTrayPortable-1.4.1.zip", "browser_download_url": "u"},
+    ]}
+    assert _find_update_asset(
+        payload, PORTABLE_ZIP_ASSET_PREFIX, PORTABLE_ZIP_ASSET_SUFFIX) is None
+    # A name with no version token stays eligible; a conflicting one does not.
+    untagged = {"tag_name": "v1.4.2", "assets": [
+        {"name": "ShamsiTrayPortable-latest.zip", "browser_download_url": "u"},
+        {"name": "ShamsiTrayPortable-1.4.1.zip", "browser_download_url": "stale"},
+    ]}
+    assert _find_update_asset(
+        untagged, PORTABLE_ZIP_ASSET_PREFIX,
+        PORTABLE_ZIP_ASSET_SUFFIX)["name"] == "ShamsiTrayPortable-latest.zip"
 
 
 def test_find_update_asset_shape_is_flavor_scoped(monkeypatch):
@@ -1107,7 +1139,8 @@ def test_download_update_streams_and_verifies(http_server, checker, qtbot, tmp_p
         checker.download_update(f"{base}/installer.exe", destination,
                                    hashlib.sha256(payload).hexdigest())
 
-    assert blocker.args == [str(destination), ""]
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
     assert destination.read_bytes() == payload          # byte-exact
     assert not destination.with_name(destination.name + ".part").exists()
     assert failed == []
@@ -1138,7 +1171,7 @@ def test_download_sha_mismatch_discards_file(http_server, checker, qtbot, tmp_pa
 
     failed, downloaded = [], []
     checker.download_failed.connect(lambda reason: failed.append(reason))
-    checker.update_downloaded.connect(lambda path, ver: downloaded.append(path))
+    checker.update_downloaded.connect(lambda path, ver, sha: downloaded.append(path))
 
     checker.download_update(f"{base}/installer.exe", destination, "00" * 32)
     qtbot.waitUntil(lambda: bool(failed), timeout=15000)
@@ -1178,10 +1211,65 @@ def test_download_truncated_body_keeps_the_prefix_a_retry_resumes(http_server, c
         checker.download_update(f"{base}/installer.exe", destination,
                                    hashlib.sha256(payload).hexdigest())
 
-    assert blocker.args == [str(destination), ""]
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
     assert destination.read_bytes() == payload
     assert not part.exists()
     assert handler.request_headers[-1].get("Range") == "bytes=20000-"
+
+
+def test_a_transport_failure_after_a_valid_resume_keeps_the_prefix(
+        checker, qtbot, tmp_path):
+    """A dropped link mid-206 must not throw away the collected prefix: the
+    retry continues from where the bytes stopped instead of starting over."""
+    payload = b"z" * 100000
+    prefix = payload[:40000]
+    destination = tmp_path / "ShamsiTraySetup-99.0.0.exe"
+    part = destination.with_name(destination.name + ".part")
+    part.write_bytes(prefix)
+    seen = []
+
+    class TruncatedResume(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(dict(self.headers.items()))
+            self.send_response(206)
+            self.send_header(
+                "Content-Range",
+                f"bytes {len(prefix)}-{len(payload) - 1}/{len(payload)}")
+            self.send_header("Content-Length",
+                             str(len(payload) - len(prefix)))
+            self.end_headers()
+            self.wfile.write(payload[len(prefix):len(prefix) + 2000])
+            self.wfile.flush()
+
+        def log_message(self, *args):
+            pass
+
+        def handle_error(self, request, client_address):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), TruncatedResume)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    failed = []
+    try:
+        checker.download_failed.connect(lambda reason: failed.append(reason))
+        checker.download_update(
+            f"http://127.0.0.1:{server.server_address[1]}/installer.exe",
+            destination, hashlib.sha256(payload).hexdigest())
+        qtbot.waitUntil(lambda: bool(failed), timeout=15000)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert failed and "canceled" not in failed[0]
+    assert len(seen) == 1                      # no from-zero restart
+    assert seen[0].get("Range") == f"bytes={len(prefix)}-"
+    assert not destination.exists()
+    assert part.exists()
+    kept = part.read_bytes()
+    assert kept.startswith(prefix)
+    assert len(kept) > len(prefix)             # the newly received bytes stay too
 
 
 def test_download_resumes_a_part_from_the_byte_it_holds(http_server, checker, qtbot, tmp_path):
@@ -1199,7 +1287,8 @@ def test_download_resumes_a_part_from_the_byte_it_holds(http_server, checker, qt
         checker.download_update(f"{base}/installer.exe", destination,
                                    hashlib.sha256(payload).hexdigest(), "99.0.0")
 
-    assert blocker.args == [str(destination), "99.0.0"]
+    assert blocker.args == [str(destination), "99.0.0",
+                            hashlib.sha256(payload).hexdigest()]
     assert destination.read_bytes() == payload
     assert handler.hits["/installer.exe"] == 1
     assert handler.request_headers[0].get("Range") == "bytes=40000-"
@@ -1222,7 +1311,8 @@ def test_download_takes_the_whole_body_when_the_server_ignores_the_range(http_se
                                    hashlib.sha256(payload).hexdigest())
 
     assert failed == []
-    assert blocker.args == [str(destination), ""]
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
     assert destination.read_bytes() == payload            # not prefix + whole
     assert handler.request_headers[0].get("Range") == "bytes=5000-"
 
@@ -1244,7 +1334,8 @@ def test_download_restarts_from_zero_when_the_resumed_bytes_fail_the_digest(http
                                    hashlib.sha256(payload).hexdigest())
 
     assert failed == []
-    assert blocker.args == [str(destination), ""]
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
     assert destination.read_bytes() == payload
     assert handler.hits["/installer.exe"] == 2            # resumed, then whole
     assert handler.request_headers[1].get("Range") is None
@@ -1266,7 +1357,8 @@ def test_download_restarts_from_zero_when_the_server_refuses_the_range(http_serv
                                    hashlib.sha256(payload).hexdigest())
 
     assert failed == []
-    assert blocker.args == [str(destination), ""]
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
     assert destination.read_bytes() == payload
     assert handler.hits["/installer.exe"] == 2
     assert handler.request_headers[1].get("Range") is None
@@ -1322,7 +1414,8 @@ def test_download_splits_a_large_asset_into_parallel_ranges(http_server, checker
         checker.download_update(f"{base}/installer.exe", destination,
                                 hashlib.sha256(payload).hexdigest(), "99.0.0")
 
-    assert blocker.args == [str(destination), "99.0.0"]
+    assert blocker.args == [str(destination), "99.0.0",
+                            hashlib.sha256(payload).hexdigest()]
     assert destination.read_bytes() == payload
     assert not part.exists()
     assert len(handler.heads) == 1                    # one probe, once
@@ -1345,7 +1438,8 @@ def test_download_keeps_one_stream_when_the_server_offers_no_ranges(http_server,
         checker.download_update(f"{base}/installer.exe", destination,
                                 hashlib.sha256(payload).hexdigest())
 
-    assert blocker.args == [str(destination), ""]
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
     assert destination.read_bytes() == payload
     assert len(handler.heads) == 1
     assert handler.hits["/installer.exe"] == 1
@@ -1372,7 +1466,8 @@ def test_download_falls_back_to_one_stream_when_range_gets_get_200(
                                 hashlib.sha256(payload).hexdigest(), "99.0.0")
 
     assert failed == []
-    assert blocker.args == [str(destination), "99.0.0"]
+    assert blocker.args == [str(destination), "99.0.0",
+                            hashlib.sha256(payload).hexdigest()]
     assert destination.read_bytes() == payload
     assert not part.exists()
     plain = [h for h in handler.request_headers if h.get("Range") is None]
@@ -1469,7 +1564,8 @@ def test_download_keeps_one_stream_for_an_asset_under_the_floor(http_server, che
         checker.download_update(f"{base}/installer.exe", destination,
                                 hashlib.sha256(payload).hexdigest())
 
-    assert blocker.args == [str(destination), ""]
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
     assert destination.read_bytes() == payload
     assert handler.hits["/installer.exe"] == 1
     assert all("Range" not in h for h in handler.request_headers)
@@ -1488,7 +1584,8 @@ def test_download_falls_back_when_the_size_probe_is_refused(http_server, checker
         checker.download_update(f"{base}/installer.exe", destination,
                                 hashlib.sha256(payload).hexdigest())
 
-    assert blocker.args == [str(destination), ""]
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
     assert destination.read_bytes() == payload
     assert len(handler.heads) == 1
     assert handler.hits["/installer.exe"] == 1
@@ -1557,7 +1654,8 @@ def test_a_failed_segment_keeps_the_contiguous_prefix_a_retry_resumes(http_serve
     with qtbot.waitSignal(checker.update_downloaded, timeout=20000) as blocker:
         checker.download_update(f"{base}/installer.exe", destination,
                                 hashlib.sha256(payload).hexdigest())
-    assert blocker.args == [str(destination), ""]
+    assert blocker.args == [str(destination), "",
+                            hashlib.sha256(payload).hexdigest()]
     assert destination.read_bytes() == payload
     assert not part.exists()
     assert handler.request_headers[-1].get("Range") == f"bytes={5 * _SEGMENT_SPAN}-"
@@ -2303,6 +2401,52 @@ def test_the_stored_answer_keeps_only_what_a_304_must_re_emit(update_cache):
     # No ETag means no conditional request, so an answer is not worth keeping.
     cache.save_answer("", payload)
     assert cache.etag() == "" and cache.answer() is None
+
+
+def test_the_new_answer_lands_before_its_etag(update_cache):
+    """Each setting flushes separately, so the old ETag is invalidated first
+    and the new one is committed last: an interrupted save leaves either a
+    matching pair or no usable validator, never a new ETag over the old body."""
+    old_payload = json.loads(_release_payload("v99.0.0"))
+    new_payload = json.loads(_release_payload("v98.0.0"))
+    UpdateCache(update_cache).save_answer('"old"', old_payload)
+
+    writes = []
+
+    class Recorder:
+        def value(self, key, default=None):
+            return update_cache.value(key, default)
+
+        def setValue(self, key, value):
+            writes.append((key, value))
+            update_cache.setValue(key, value)
+
+    UpdateCache(Recorder()).save_answer('"new"', new_payload)
+
+    etag_key = APP_CONFIG.UPDATE_RELEASE_ETAG_SETTING_KEY
+    assert writes[0] == (etag_key, "")
+    assert writes[-1] == (etag_key, '"new"')
+    assert [key for key, _value in writes] == [
+        etag_key,
+        APP_CONFIG.UPDATE_RELEASE_ANSWER_SETTING_KEY,
+        APP_CONFIG.UPDATE_RELEASE_SOURCE_SETTING_KEY,
+        etag_key,
+    ]
+    stored = UpdateCache(update_cache)
+    assert stored.etag() == '"new"'
+    assert stored.answer()["tag_name"] == "v98.0.0"
+
+    class Interrupted(Recorder):
+        def setValue(self, key, value):
+            if key == etag_key and value == '"newer"':
+                raise RuntimeError("interrupted")
+            super().setValue(key, value)
+
+    newer_payload = json.loads(_release_payload("v97.0.0"))
+    UpdateCache(Interrupted()).save_answer('"newer"', newer_payload)
+    stored = UpdateCache(update_cache)
+    assert stored.etag() == ""
+    assert stored.answer()["tag_name"] == "v97.0.0"
 
 
 def test_an_unreadable_stored_answer_reads_as_absent(update_cache):

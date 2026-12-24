@@ -70,9 +70,9 @@ from utils.event_io import (RECURRENCE_MONTHLY, RECURRENCE_NONE,
                             breakable, events_sorted_by_next_occurrence,
                             export_events_to_file, import_events_from_file,
                             is_expired_one_time, keys_share_visible_date,
-                            make_event_key, next_occurrence_jdate,
-                            normalize_reminder, parse_event_key,
-                            recurrence_of_key, truncate_preview)
+                            make_event_key, next_occurrence_jdate, normalize_reminder,
+                            parse_event_key, recurrence_of_key,
+                            truncate_preview)
 from utils.logger import setup_logging
 from utils.ui_helpers import (FocusRingButton, ReservedRailScrollArea, SCROLL_BOTTOM_PAD_PX, WorkAreaCombo,
                               accent_button_stylesheet, center_combo_items,
@@ -888,12 +888,14 @@ class EventManagerWindow(BaseFramelessWindow):
                     continue
             if search_text:
                 # The haystack carries the displayed label PLUS the anchor
-                # month's name, so typing «مهر» or a year finds an event whose
-                # numeric label (۱۴۰۵/۰۸/۰۱) names no month.
+                # month's name, normalized as one raw string so the whitespace
+                # fold spans the date/month gap: typing «۱۴۰۵/۰۷/۰۱ مهر» finds
+                # an event whose numeric label (۱۴۰۵/۰۷/۰۱) names no month.
                 text_haystack = normalize_search_text(str(entry.get("text", "")))
-                date_haystack = normalize_search_text(_event_date_label(key))
+                raw_date = _event_date_label(key)
                 if parsed is not None and parsed[1] is not None:
-                    date_haystack += " " + normalize_search_text(persian_month_name(parsed[1]))
+                    raw_date += " " + persian_month_name(parsed[1])
+                date_haystack = normalize_search_text(raw_date)
                 if search_text not in text_haystack and search_text not in date_haystack:
                     continue
             if is_expired and not show_past and selected_type != _TYPE_PAST:
@@ -984,7 +986,7 @@ class EventManagerWindow(BaseFramelessWindow):
         row.deleteLater()
 
     def _install_arrow_maps(self) -> None:
-        """The manager's declared lines (ui/widgets/arrow_navigation.py).
+        """The manager's declared lines.
 
         The caption bar is one line («افزودن رویداد» · minimize · close) and the
         footer another (اimport · export). Each event row contributes its own
