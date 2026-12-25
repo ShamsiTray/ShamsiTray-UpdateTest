@@ -1,5 +1,5 @@
 #define MyAppName      "ShamsiTrayTest"
-#define MyAppVersion   "1.4.35"
+#define MyAppVersion   "1.4.36"
 #define MyAppPublisher "ShamsiTray"
 #define MyAppExeName   "ShamsiTrayTest.exe"
 
