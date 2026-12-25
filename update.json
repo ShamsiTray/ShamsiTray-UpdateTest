@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.36",
-  "notes": "### Changed\n\n- Same content as 1.4.35, released as the update target for a 1.4.35 copy so the portable update offer, download and corrected blocked-folder notice can be retested end to end.\n\n### Testing this pair\n\n- This release is the update source for a 1.4.35 copy (installed or portable).\r\n",
+  "tag": "v1.4.37",
+  "notes": "### Fixed\n\n- Reinstalling after an uninstall that kept your data no longer claims the app was updated to the installed version. The first launch after a reinstall now starts its update baseline fresh while keeping your settings, events, themes, reminders and holidays.\n\n### Testing this pair\n\n- This release verifies the reinstall-over-retained-data fix and remains the update target for a 1.4.36 copy.\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.36.zip",
-      "size": 52079675,
-      "sha256": "6a7384e4dc3055b3ab36db1d85cd96ed58f77f7bdbda54c23cf0c04fcf8f5294"
+      "name": "ShamsiTrayPortable-1.4.37.zip",
+      "size": 52081411,
+      "sha256": "56a7c4f7382eb30aacfd20178bc6aa62f3f2e790f7e12c249d8ca66e0ecbee49"
     },
     {
-      "name": "ShamsiTraySetup-1.4.36.exe",
-      "size": 30734446,
-      "sha256": "93d60b95b6d5022873c80e5270e3d82b8a40cac25b4e022094c8ac3f6103c0fc"
+      "name": "ShamsiTraySetup-1.4.37.exe",
+      "size": 30746818,
+      "sha256": "d052e6d81e89b0d84428660ff90826d2d20c40a01a7837e895ec20d7babf6687"
     }
   ]
 }
