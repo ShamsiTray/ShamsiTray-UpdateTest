@@ -70,6 +70,16 @@ falls back to GitHub's generated notes. Keep the heading shape:
 - Dragging frameless windows keeps working when the pointer leaves them, and closing the tutorial with Alt+F4 no longer causes glitches.
 - The tray icon's day number is easier to read on two-digit days, and wide dates are no longer clipped.
 
+## [1.4.35] - 2026-12-25
+
+### Fixed
+
+- Portable updates now explain a blocked app folder more honestly: another program may have it open (File Explorer, a terminal, an archive tool, or an antivirus scan), or Windows denied access. Close anything using the folder, open ShamsiTray, and check for updates again.
+
+### Testing this pair
+
+- This release is the baseline for a 1.4.35 to 1.4.36 update test: install it (or unpack the portable bundle), then take the update offer once 1.4.36 is published. Hold the app folder open in File Explorer to exercise the corrected failure notice.
+
 ## [1.4.34] - 2026-12-25
 
 ### Changed
