@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.30",
-  "notes": "### Changed\n\n- Same content as 1.4.29, released as the update target for a 1.4.29 copy so the update offer, download and apply can be retested end to end.\n\n### Testing this pair\n\n- This release is the update source for a 1.4.29 copy (installed or portable).\r\n",
+  "tag": "v1.4.31",
+  "notes": "### Fixed\n\n- Portable updates now launch the staged updater with a clean environment, so the frozen app's PyInstaller state no longer leaks into it.\n- The download card's «ادامه در پس‌زمینه» caption has its half-space restored.\n\n### Testing this pair\n\n- This release is the baseline for a 1.4.31 to 1.4.32 update test: install it (or unpack the portable bundle), then take the update offer once 1.4.32 is published.\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.30.zip",
-      "size": 52080505,
-      "sha256": "ddeb81f3aeaf7781a41182dd1a813bc2ebca96207a85c27e4d331d1c3f19992e"
+      "name": "ShamsiTrayPortable-1.4.31.zip",
+      "size": 52079425,
+      "sha256": "f088967101f5ecb2d3070adb82efe930f1b406e1a387a2242039be50ab688cc1"
     },
     {
-      "name": "ShamsiTraySetup-1.4.30.exe",
-      "size": 30729558,
-      "sha256": "7838cbedbd71a2250037b20ee2786e32cd766c618d8311b107b38ff1b9e3d382"
+      "name": "ShamsiTraySetup-1.4.31.exe",
+      "size": 30737256,
+      "sha256": "ffcdffdc4dd06ddfa9b3282f4e897f536783799624c674f3f95bb8d6b83e2d0d"
     }
   ]
 }
