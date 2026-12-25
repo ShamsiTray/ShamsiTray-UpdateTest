@@ -70,6 +70,16 @@ falls back to GitHub's generated notes. Keep the heading shape:
 - Dragging frameless windows keeps working when the pointer leaves them, and closing the tutorial with Alt+F4 no longer causes glitches.
 - The tray icon's day number is easier to read on two-digit days, and wide dates are no longer clipped.
 
+## [1.4.33] - 2026-12-25
+
+### Fixed
+
+- Portable updates now wait up to 30 seconds for the updated app to confirm it finished starting, so slow cold starts are no longer rolled back.
+
+### Testing this pair
+
+- This release is the baseline for a 1.4.33 to 1.4.34 update test: install it (or unpack the portable bundle), then take the update offer once 1.4.34 is published.
+
 ## [1.4.32] - 2026-12-25
 
 ### Changed
