@@ -70,6 +70,16 @@ falls back to GitHub's generated notes. Keep the heading shape:
 - Dragging frameless windows keeps working when the pointer leaves them, and closing the tutorial with Alt+F4 no longer causes glitches.
 - The tray icon's day number is easier to read on two-digit days, and wide dates are no longer clipped.
 
+## [1.4.38] - 2026-12-25
+
+### Fixed
+
+- Stopping a download with «توقف» now keeps the bytes already received, and the next attempt resumes automatically without starting over. A stop before any data arrived still discards the empty partial file.
+
+### Testing this pair
+
+- This release verifies keeping a stopped download and resuming it on the next attempt. Start a download in a 1.4.37 copy, stop it partway, then check for updates again: the retry continues from the saved bytes.
+
 ## [1.4.37] - 2026-12-25
 
 ### Fixed
