@@ -70,6 +70,16 @@ falls back to GitHub's generated notes. Keep the heading shape:
 - Dragging frameless windows keeps working when the pointer leaves them, and closing the tutorial with Alt+F4 no longer causes glitches.
 - The tray icon's day number is easier to read on two-digit days, and wide dates are no longer clipped.
 
+## [1.4.37] - 2026-12-25
+
+### Fixed
+
+- Reinstalling after an uninstall that kept your data no longer claims the app was updated to the installed version. The first launch after a reinstall now starts its update baseline fresh while keeping your settings, events, themes, reminders and holidays.
+
+### Testing this pair
+
+- This release verifies the reinstall-over-retained-data fix and remains the update target for a 1.4.36 copy.
+
 ## [1.4.36] - 2026-12-25
 
 ### Changed
