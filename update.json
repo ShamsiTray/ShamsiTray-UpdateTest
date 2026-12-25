@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.34",
-  "notes": "### Changed\n\n- Same content as 1.4.33, released as the update target for a 1.4.33 copy so the portable update offer, download and apply can be retested end to end.\n\n### Testing this pair\n\n- This release is the update source for a 1.4.33 copy (installed or portable).\r\n",
+  "tag": "v1.4.36",
+  "notes": "### Changed\n\n- Same content as 1.4.35, released as the update target for a 1.4.35 copy so the portable update offer, download and corrected blocked-folder notice can be retested end to end.\n\n### Testing this pair\n\n- This release is the update source for a 1.4.35 copy (installed or portable).\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.34.zip",
-      "size": 52082678,
-      "sha256": "09f1c444b66a24271fcce0eb33f731b87e9f9ec35b34a7dae51391c8562fb3ea"
+      "name": "ShamsiTrayPortable-1.4.36.zip",
+      "size": 52079675,
+      "sha256": "6a7384e4dc3055b3ab36db1d85cd96ed58f77f7bdbda54c23cf0c04fcf8f5294"
     },
     {
-      "name": "ShamsiTraySetup-1.4.34.exe",
-      "size": 30739726,
-      "sha256": "80fed32bb52fc0168fba2e7c6fc4173d0376f63a0b2e4ce9d7dffe7c9dc8e9c2"
+      "name": "ShamsiTraySetup-1.4.36.exe",
+      "size": 30734446,
+      "sha256": "93d60b95b6d5022873c80e5270e3d82b8a40cac25b4e022094c8ac3f6103c0fc"
     }
   ]
 }
