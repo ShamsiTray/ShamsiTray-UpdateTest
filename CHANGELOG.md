@@ -70,6 +70,17 @@ falls back to GitHub's generated notes. Keep the heading shape:
 - Dragging frameless windows keeps working when the pointer leaves them, and closing the tutorial with Alt+F4 no longer causes glitches.
 - The tray icon's day number is easier to read on two-digit days, and wide dates are no longer clipped.
 
+## [1.4.31] - 2026-12-25
+
+### Fixed
+
+- Portable updates now launch the staged updater with a clean environment, so the frozen app's PyInstaller state no longer leaks into it.
+- The download card's «ادامه در پس‌زمینه» caption has its half-space restored.
+
+### Testing this pair
+
+- This release is the baseline for a 1.4.31 to 1.4.32 update test: install it (or unpack the portable bundle), then take the update offer once 1.4.32 is published.
+
 ## [1.4.30] - 2026-12-24
 
 ### Changed
