@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.32",
-  "notes": "### Changed\n\n- Same content as 1.4.31, released as the update target for a 1.4.31 copy so the update offer, download and apply can be retested end to end.\n\n### Testing this pair\n\n- This release is the update source for a 1.4.31 copy (installed or portable).\r\n",
+  "tag": "v1.4.33",
+  "notes": "### Fixed\n\n- Portable updates now wait up to 30 seconds for the updated app to confirm it finished starting, so slow cold starts are no longer rolled back.\n\n### Testing this pair\n\n- This release is the baseline for a 1.4.33 to 1.4.34 update test: install it (or unpack the portable bundle), then take the update offer once 1.4.34 is published.\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.32.zip",
-      "size": 52083148,
-      "sha256": "5f4d4e800da163eab76836b3a6ad7bf0169203773045f8c1eafc70da785a4d44"
+      "name": "ShamsiTrayPortable-1.4.33.zip",
+      "size": 52079975,
+      "sha256": "0a11c75c88283849b6b8ebddb79bda34220e91f9988c02ca9bd9a7ca7fbb67be"
     },
     {
-      "name": "ShamsiTraySetup-1.4.32.exe",
-      "size": 30733069,
-      "sha256": "96bc1372da87d48eb280e9c0c62d2ac61125b65b7a891c60c5ce2fe2b13f70b9"
+      "name": "ShamsiTraySetup-1.4.33.exe",
+      "size": 30730009,
+      "sha256": "091557d4146b6ff0a5909f1d03ca4347878d2eecd88b30c438135b607e6140ae"
     }
   ]
 }
