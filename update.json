@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.38",
-  "notes": "### Fixed\n\n- Stopping a download with «توقف» now keeps the bytes already received, and the next attempt resumes automatically without starting over. A stop before any data arrived still discards the empty partial file.\n\n### Testing this pair\n\n- This release verifies keeping a stopped download and resuming it on the next attempt. Start a download in a 1.4.37 copy, stop it partway, then check for updates again: the retry continues from the saved bytes.\r\n",
+  "tag": "v1.4.39",
+  "notes": "### Changed\n\n- Same content as 1.4.38, released as the update target for a 1.4.38 copy so stopping a download and resuming it on the next attempt can be tested end to end.\n\n### Testing this pair\n\n- This release is the update target for a 1.4.38 copy. Start the 1.4.39 download, press «توقف» partway through, then check for updates again: the next attempt continues from the saved bytes instead of starting over.\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.38.zip",
-      "size": 52082353,
-      "sha256": "8c301c433da178863004ecd7554c7bc3947d7d55b760f8b6d1b1d9069b9cb389"
+      "name": "ShamsiTrayPortable-1.4.39.zip",
+      "size": 52083800,
+      "sha256": "b29eb982eb1ed035529f1597de5fb04052ddccd93280a584c66cfd80a86bd9c1"
     },
     {
-      "name": "ShamsiTraySetup-1.4.38.exe",
-      "size": 30744925,
-      "sha256": "3bbb1ea01013f9155b266fbcae869df2bdffd684154cc6e91e362e14f3bffc6a"
+      "name": "ShamsiTraySetup-1.4.39.exe",
+      "size": 30737749,
+      "sha256": "8a88cb9ebd878ebc78d66df16ddf4b98caadb6dcc4993e0fe2b5dd466adbf000"
     }
   ]
 }
