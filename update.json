@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "tag": "v1.4.37",
-  "notes": "### Fixed\n\n- Reinstalling after an uninstall that kept your data no longer claims the app was updated to the installed version. The first launch after a reinstall now starts its update baseline fresh while keeping your settings, events, themes, reminders and holidays.\n\n### Testing this pair\n\n- This release verifies the reinstall-over-retained-data fix and remains the update target for a 1.4.36 copy.\r\n",
+  "tag": "v1.4.38",
+  "notes": "### Fixed\n\n- Stopping a download with «توقف» now keeps the bytes already received, and the next attempt resumes automatically without starting over. A stop before any data arrived still discards the empty partial file.\n\n### Testing this pair\n\n- This release verifies keeping a stopped download and resuming it on the next attempt. Start a download in a 1.4.37 copy, stop it partway, then check for updates again: the retry continues from the saved bytes.\r\n",
   "assets": [
     {
-      "name": "ShamsiTrayPortable-1.4.37.zip",
-      "size": 52081411,
-      "sha256": "56a7c4f7382eb30aacfd20178bc6aa62f3f2e790f7e12c249d8ca66e0ecbee49"
+      "name": "ShamsiTrayPortable-1.4.38.zip",
+      "size": 52082353,
+      "sha256": "8c301c433da178863004ecd7554c7bc3947d7d55b760f8b6d1b1d9069b9cb389"
     },
     {
-      "name": "ShamsiTraySetup-1.4.37.exe",
-      "size": 30746818,
-      "sha256": "d052e6d81e89b0d84428660ff90826d2d20c40a01a7837e895ec20d7babf6687"
+      "name": "ShamsiTraySetup-1.4.38.exe",
+      "size": 30744925,
+      "sha256": "3bbb1ea01013f9155b266fbcae869df2bdffd684154cc6e91e362e14f3bffc6a"
     }
   ]
 }
