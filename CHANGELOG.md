@@ -70,6 +70,16 @@ falls back to GitHub's generated notes. Keep the heading shape:
 - Dragging frameless windows keeps working when the pointer leaves them, and closing the tutorial with Alt+F4 no longer causes glitches.
 - The tray icon's day number is easier to read on two-digit days, and wide dates are no longer clipped.
 
+## [1.4.39] - 2026-12-26
+
+### Changed
+
+- Same content as 1.4.38, released as the update target for a 1.4.38 copy so stopping a download and resuming it on the next attempt can be tested end to end.
+
+### Testing this pair
+
+- This release is the update target for a 1.4.38 copy. Start the 1.4.39 download, press «توقف» partway through, then check for updates again: the next attempt continues from the saved bytes instead of starting over.
+
 ## [1.4.38] - 2026-12-25
 
 ### Fixed
